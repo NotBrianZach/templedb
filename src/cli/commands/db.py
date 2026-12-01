@@ -218,96 +218,21 @@ class DBCommands(Command):
     def _pin_holders(self, db_path):
         """Name the processes actually holding a WAL read mark.
 
-        This is a measurement, not the open-file-handle guess it
-        replaces. The guess was wrong here in the way that matters: it
-        blamed the oldest process with the database open, which was an
-        `ai mcp daemon` holding only the lock byte that *every*
-        connection holds, while the real pin belonged to two
-        `ai agent serve --stdio` processes further down the list.
-
-        Two sources, joined:
-
-        * The -shm file's WalCkptInfo. Two 48-byte WalIndexHdr copies
-          come first, so nBackfill sits at offset 96 and aReadMark[0..4]
-          at 100..119. A mark of 0xFFFFFFFF is an unused slot; anything
-          below mxFrame is a snapshot holding the checkpoint there.
-        * /proc/locks. SQLite takes a POSIX read lock on one byte per
-          read mark -- aLock[3+i], i.e. byte 123+i -- and the kernel
-          records the owning pid. Fields are 1-indexed as
-          `id: POSIX ADVISORY READ <pid> <maj>:<min>:<inode> <start> <end>`,
-          so the pid is field 5 and dev:inode is field 6. Getting those
-          two transposed is why this looked impossible at first.
-
-        Returns [(frame, pid, cmdline)] for marks below mxFrame, lowest
-        frame first -- the lowest is the one holding the line. Empty on
-        any failure: a health check reports less rather than breaking.
+        Thin delegate: the implementation moved to `db_utils` so the
+        `wal_within_size_budget` doctor invariant could stop guessing.
+        It had its own "oldest process with the DB open is probably the
+        pin" heuristic, which named a pid holding no read mark at all --
+        two tools disagreeing about the same fact, with only this one
+        right. Shared code is how they stay agreed.
         """
-        import struct
-        marks = []
-        try:
-            with open(str(db_path) + "-shm", "rb") as fh:
-                b = fh.read(160)
-            if len(b) < 132:
-                return []
-            mx, = struct.unpack_from("<I", b, 16)
-            read_marks = struct.unpack_from("<5I", b, 100)
-        except Exception:
-            return []
-
-        try:
-            shm_ino = str(os.stat(str(db_path) + "-shm").st_ino)
-        except Exception:
-            return []
-
-        by_byte = {}
-        try:
-            with open("/proc/locks") as fh:
-                for line in fh:
-                    f = line.split()
-                    if len(f) < 8:
-                        continue
-                    if f[5].rsplit(":", 1)[-1] != shm_ino:
-                        continue
-                    try:
-                        start = int(f[6])
-                    except ValueError:
-                        continue
-                    by_byte.setdefault(start, []).append(f[4])
-        except Exception:
-            return []
-
-        for i, frame in enumerate(read_marks):
-            if frame == 0xFFFFFFFF or frame == 0 or frame >= mx:
-                continue
-            for pid in by_byte.get(123 + i, []):
-                marks.append((frame, pid, self._cmdline(pid)))
-        marks.sort(key=lambda t: t[0])
-        return marks
+        from db_utils import wal_pin_holders
+        return wal_pin_holders(str(db_path))
 
     @staticmethod
     def _cmdline(pid):
-        """The templedb subcommand a pid is running, or '?' if unreadable.
-
-        Everything before the arguments is noise here: every one of
-        these processes is the same interpreter running the same
-        launcher out of the same store path, so a prefix-truncated
-        cmdline printed six identical-looking lines. The role
-        (`ai agent serve --stdio`, `gui`, `ai mcp daemon`) is the whole
-        point, so drop the interpreter and script and keep the rest.
-        """
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                parts = [p for p in fh.read().split(b"\0") if p]
-        except Exception:
-            return "?"
-        argv = [p.decode(errors="replace") for p in parts]
-        for i, a in enumerate(argv):
-            if a.endswith(".py") or a.endswith("templedb"):
-                argv = argv[i + 1:]
-                break
-        else:
-            argv = argv[1:]
-        return " ".join(argv)[:60] or "?"
+        """The templedb subcommand a pid is running, or '?' if unreadable."""
+        from db_utils import pid_cmdline
+        return pid_cmdline(pid)
 
     def _pin_is_frozen(self, ckpt_frames, log_frames):
         """Describe whether the pinned frame has moved since the last run.

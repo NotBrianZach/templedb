@@ -1320,7 +1320,7 @@ Must be called from the command loop, never from a process filter."
     (insert "| =SPC a T A o=    | Open session by id                        |\n")
     (insert "| =SPC a T A l=    | List sessions (RET/k/K/g inside)          |\n")
     (insert "| =SPC a T A ?=    | Ask agent about symbol at point           |\n")
-    (insert "| =SPC a T A L=    | Show agent work log                       |\n\n")
+    (insert "| =SPC a T A L=    | Show agent work log (g/P/L/RET/? inside)  |\n\n")
 
     (insert "| Marker              | Where             | Meaning                              |\n")
     (insert "|---------------------+-------------------+--------------------------------------|\n")
@@ -4332,48 +4332,306 @@ Includes goal text and per-project context items."
     (switch-to-buffer-other-window agent-buf)))
 
 ;;;; Work log viewer
+
+;; The log is a read-only org buffer like the roster, and for a long
+;; while it was the only one of the two with no keys and no guide:
+;; `SPC a T A L' rendered it once and left you with org-mode's
+;; bindings, so narrowing to a project or widening the entry count
+;; meant re-invoking the command with a prefix argument and knowing
+;; that was a thing it took.  The keymap and the `?' guide below close
+;; that; the hint line in the header makes the keys discoverable
+;; without reading either.
+
+(defconst templedb-agent--work-log-buffer "*Temple Agent Work Log*")
+
+(defvar-local templedb-agent--work-log-project nil
+  "Project slug the work log is filtered to, or nil for every project.")
+
+(defvar-local templedb-agent--work-log-limit 50
+  "How many work log entries to ask `ai agent log' for.")
+
+(defconst templedb-agent--work-log-tools
+  '(("templedb ai agent log --limit N"
+     "The command this buffer renders. Newest completed run first,
+every project.")
+    ("templedb ai agent log --project SLUG --limit N"
+     "One project's runs — what `P' does from in here.")
+    ("templedb --json ai agent fleet"
+     "Live state instead of history: every session bucketed by who is
+blocked on whom. `R' opens it in Emacs.")
+    ("templedb ai agent sessions --recent-days N --limit N"
+     "Flat session list, and the way to get session *ids* — the work
+log prints a project and a cost but never an id."))
+  "CLI forms behind the work log buffer, as (COMMAND DESCRIPTION).
+Same contract as `templedb-agent--fleet-tools': the guide renders this
+rather than spelling the commands out in prose twice.")
+
+(defun templedb-agent--work-log-tools-text (&optional indent)
+  "Render `templedb-agent--work-log-tools' as plain text, INDENT spaces in."
+  (let ((pad (make-string (or indent 0) ?\s)))
+    (mapconcat
+     (lambda (tool)
+       (concat pad (car tool) "\n"
+               (mapconcat (lambda (l) (concat pad "    " l))
+                          (split-string (cadr tool) "\n" t) "\n")))
+     templedb-agent--work-log-tools "\n\n")))
+
+(defun templedb-agent--work-log-render ()
+  "Re-run `ai agent log' and redraw the work log buffer.
+Must be called from the work log buffer: the project filter and the
+entry limit are buffer-local, and the `with-temp-buffer' below would
+not see them."
+  (let* ((project templedb-agent--work-log-project)
+         (limit templedb-agent--work-log-limit)
+         (args (append (list "ai" "agent" "log")
+                       (when project (list "--project" project))
+                       (list "--limit" (number-to-string limit))))
+         (output (with-temp-buffer
+                   (apply #'call-process templedb-agent-executable
+                          nil t nil args)
+                   (buffer-string)))
+         (inhibit-read-only t))
+    (erase-buffer)
+    (insert "#+TITLE: Temple Agent Work Log\n")
+    (insert (format "#+SUBTITLE: %s · newest %d\n"
+                    (if project (format "Project: %s" project)
+                      "Every project")
+                    limit))
+    (insert (format "#+DATE: %s\n" (format-time-string "%Y-%m-%d %H:%M")))
+    ;; An org comment, so it dims into the header instead of competing
+    ;; with the entries, while still being the first line you read.
+    ;; `?' is the long form of the same list.
+    ;;
+    ;; Resolved through `substitute-command-keys' rather than spelled
+    ;; out, for the same reason the guide is: under evil the plain keys
+    ;; are vim's, so a hardcoded "g refresh · ? help" would name two
+    ;; keys that search and prefix instead. This runs after the mode is
+    ;; on, so the maps it reads are the ones the reader actually has.
+    (insert (substitute-command-keys
+             (concat "# \\[templedb-agent-work-log-refresh] refresh"
+                     " · \\[templedb-agent-work-log-filter-project] project"
+                     " · \\[templedb-agent-work-log-set-limit] limit"
+                     " · \\[templedb-agent-work-log-next]/"
+                     "\\[templedb-agent-work-log-previous] entry"
+                     " · \\[templedb-agent-work-log-open-roster] project roster"
+                     " · \\[templedb-agent-roster] full roster"
+                     " · \\[templedb-agent-work-log-guide] help\n\n")))
+    (if (string-match-p "No work log" output)
+        (insert "No entries yet. Work log entries are created automatically\nwhen agent runs complete.\n")
+      ;; Parse the CLI output into Org headings
+      (let ((lines (split-string output "\n" t)))
+        (dolist (line lines)
+          (cond
+           ;; Timestamp line: [2026-07-28 12:34] bza (completed $0.0234)
+           ((string-match "^\\[\\([^]]+\\)\\] \\([^ ]+\\) (\\(.*\\))" line)
+            ;; The slug rides along as a text property so RET has
+            ;; something to act on without re-parsing the heading.
+            (let ((slug (match-string 2 line)))
+              (insert (propertize
+                       (format "* %s — %s (%s)\n"
+                               slug
+                               (match-string 1 line)
+                               (match-string 3 line))
+                       'templedb-work-log-project slug))))
+           ;; Question line
+           ((string-match "^  Q: \\(.*\\)" line)
+            (insert (format "  *Q:* %s\n" (match-string 1 line))))
+           ;; Summary line
+           ((string-match "^  \\(.*\\)" line)
+            (insert (format "  %s\n" (match-string 1 line))))
+           (t (insert "\n"))))))
+    (goto-char (point-min))))
+
+(defun templedb-agent--work-log-check-buffer ()
+  "Signal unless the current buffer is the work log."
+  (unless (derived-mode-p 'templedb-agent-work-log-mode)
+    (user-error "Not in the Temple Agent work log")))
+
+(defun templedb-agent-work-log-refresh ()
+  "Re-fetch and redraw the work log."
+  (interactive)
+  (templedb-agent--work-log-check-buffer)
+  (templedb-agent--work-log-render))
+
+(defun templedb-agent-work-log-filter-project (project)
+  "Filter the work log to PROJECT, or clear the filter with empty input."
+  (interactive
+   (list (completing-read "Project (empty = all): "
+                          (templedb-agent--project-slugs) nil nil)))
+  (templedb-agent--work-log-check-buffer)
+  (setq templedb-agent--work-log-project
+        (and (not (string-empty-p project)) project))
+  (templedb-agent--work-log-render))
+
+(defun templedb-agent-work-log-set-limit (limit)
+  "Show the newest LIMIT work log entries."
+  (interactive
+   (list (read-number "Entries: " templedb-agent--work-log-limit)))
+  (templedb-agent--work-log-check-buffer)
+  (setq templedb-agent--work-log-limit (max 1 (truncate limit)))
+  (templedb-agent--work-log-render))
+
+(defun templedb-agent-work-log-next ()
+  "Move to the next work log entry."
+  (interactive)
+  (outline-next-visible-heading 1))
+
+(defun templedb-agent-work-log-previous ()
+  "Move to the previous work log entry."
+  (interactive)
+  (outline-previous-visible-heading 1))
+
+(defun templedb-agent--work-log-project-at-point ()
+  "Project slug of the entry at or above point, or nil."
+  (or (get-text-property (line-beginning-position)
+                         'templedb-work-log-project)
+      (save-excursion
+        (beginning-of-line)
+        (and (re-search-backward "^\\* " nil t)
+             (get-text-property (point) 'templedb-work-log-project)))))
+
+(defun templedb-agent-work-log-open-roster ()
+  "Open the roster scoped to the project of the entry at point.
+`ai agent log' prints a project and a cost but no session id, so the
+honest jump from an entry is that project's roster rather than a
+session this buffer cannot name."
+  (interactive)
+  (let ((project (templedb-agent--work-log-project-at-point)))
+    (templedb-agent-roster)
+    (when project
+      (with-current-buffer templedb-agent--roster-buffer
+        (setq templedb-agent--roster-project project)
+        (templedb-agent-roster-refresh))
+      (message "Roster filtered to %s" project))))
+
+(defun templedb-agent--work-log-key-lines ()
+  "Key/action lines for the guide, resolved against the live keymaps.
+Must run in the work log buffer: `substitute-command-keys' reads the
+*active* maps, which is what makes this report the evil aliases to an
+evil user and the plain bindings to everyone else."
+  (mapcar
+   (lambda (pair)
+     (cons (substitute-command-keys (format "\\[%s]" (car pair)))
+           (cdr pair)))
+   '((templedb-agent-work-log-refresh . "re-run `ai agent log' and redraw")
+     (templedb-agent-work-log-filter-project . "scope to one project (empty input clears it)")
+     (templedb-agent-work-log-set-limit . "how many entries to fetch")
+     (templedb-agent-work-log-next . "next entry")
+     (templedb-agent-work-log-previous . "previous entry")
+     (templedb-agent-work-log-open-roster . "roster for the project on this entry")
+     (templedb-agent-roster . "the full roster, unfiltered")
+     (templedb-agent-work-log-guide . "this guide")
+     (quit-window . "quit"))))
+
+(defun templedb-agent-work-log-guide ()
+  "Show what every work log key does, and the CLI behind this buffer.
+The key column is read out of the keymaps that are live *here*, so it
+shows the bindings this config actually has rather than the ones the
+source happens to list."
+  (interactive)
+  (templedb-agent--work-log-check-buffer)
+  (let ((keys (templedb-agent--work-log-key-lines))
+        (evil (bound-and-true-p evil-local-mode))
+        (project templedb-agent--work-log-project)
+        (limit templedb-agent--work-log-limit))
+    (with-help-window "*Temple Agent Work Log Guide*"
+      (with-current-buffer standard-output
+        (insert "Temple Agent Work Log\n")
+        (insert "=====================\n\n")
+        (insert "What the fleet has actually been doing: one entry per completed\n"
+                "run, newest first, with the prompt that started it, the tools it\n"
+                "reached for and what it cost. The buffer renders\n"
+                "`templedb ai agent log', so it and the CLI cannot drift into two\n"
+                "accounts of the same history.\n\n")
+        (insert (format "Showing: %s, newest %d.\n\n"
+                        (or project "every project") limit))
+        (insert "Keys\n----\n")
+        (when evil
+          (insert "(evil is on, so these are the motion-state aliases; the plain\n"
+                  "bindings n g ? are left to vim and still search and move.)\n"))
+        (dolist (k keys)
+          (insert (format "  %-8s %s\n" (car k) (cdr k))))
+        (insert "  TAB      fold the entry at point (org-mode's own key)\n")
+        (insert "\nHistory, not state\n")
+        (insert   "------------------\n")
+        (insert "An entry lands when a run *completes*, so a session that is still\n"
+                "working, or interrupted, or blocked on a question, is not in here\n"
+                "at all — that is what the roster is for, and why RET and R both\n"
+                "lead there. Cost is per run, so a project's spend is the sum of\n"
+                "its entries rather than anything this buffer prints.\n")
+        (insert "\nFrom a shell\n")
+        (insert   "------------\n")
+        (insert (templedb-agent--work-log-tools-text 2))
+        (insert "\n")))))
+
+(defvar templedb-agent-work-log-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "g")   #'templedb-agent-work-log-refresh)
+    (define-key map (kbd "P")   #'templedb-agent-work-log-filter-project)
+    (define-key map (kbd "L")   #'templedb-agent-work-log-set-limit)
+    (define-key map (kbd "n")   #'templedb-agent-work-log-next)
+    (define-key map (kbd "p")   #'templedb-agent-work-log-previous)
+    (define-key map (kbd "RET") #'templedb-agent-work-log-open-roster)
+    (define-key map (kbd "R")   #'templedb-agent-roster)
+    (define-key map (kbd "?")   #'templedb-agent-work-log-guide)
+    (define-key map (kbd "q")   #'quit-window)
+    map)
+  "Keymap for `templedb-agent-work-log-mode'.
+Single letters are safe to take here because the buffer is read-only:
+the org-mode self-insert bindings they shadow could only ever have
+errored.  Under evil the state maps outrank this one, so see
+`templedb-agent--work-log-evil-setup' for the aliases that take over
+there.")
+
+;; Same collision as the roster's, for the same reason: evil's state
+;; maps live in `emulation-mode-map-alists' and so beat a major-mode
+;; map.  n (search-next), g (the gg prefix) and ? (search-backward)
+;; belong to vim and are not stolen back; each shadowed command gets a
+;; second key motion state leaves alone instead.
+(defun templedb-agent--work-log-evil-setup ()
+  "Bind the work log's commands to keys evil's motion state leaves free."
+  (dolist (b '(("g r" templedb-agent-work-log-refresh)    ; was g
+               ("g ?" templedb-agent-work-log-guide)      ; ? is evil search
+               ("C-n" templedb-agent-work-log-next)       ; was n
+               ("C-p" templedb-agent-work-log-previous)
+               ("p"   templedb-agent-work-log-previous)
+               ("P"   templedb-agent-work-log-filter-project)
+               ("L"   templedb-agent-work-log-set-limit)
+               ("RET" templedb-agent-work-log-open-roster)
+               ("R"   templedb-agent-roster)
+               ("q"   quit-window)))
+    (evil-define-key* '(motion normal) templedb-agent-work-log-mode-map
+                      (kbd (nth 0 b)) (nth 1 b))))
+
+(with-eval-after-load 'evil
+  (templedb-agent--work-log-evil-setup))
+
+(define-derived-mode templedb-agent-work-log-mode org-mode "TAgent-Log"
+  "Major mode for the Temple Agent work log.
+
+\\{templedb-agent-work-log-mode-map}"
+  (setq-local buffer-read-only t)
+  ;; Picks up the auxiliary map above — including after a bare
+  ;; `load-file' of this file over a live work log buffer, where evil's
+  ;; own `after-change-major-mode-hook' normalisation never re-runs.
+  (when (fboundp 'evil-normalize-keymaps)
+    (evil-normalize-keymaps)))
+
 (defun templedb-agent-work-log (&optional project)
   "Show the agent work log as an Org buffer.
-Optionally filter by PROJECT slug."
+With a prefix argument, prompt for a PROJECT slug to filter to.  A bare
+call keeps whatever filter the buffer already has, so re-running this
+command does not silently undo a filter set from inside the buffer."
   (interactive
    (list (when current-prefix-arg
            (completing-read "Project: " (templedb-agent--project-slugs) nil t))))
-  (let* ((cmd (if project
-                  (list templedb-agent-executable "ai" "agent" "log"
-                        "--project" project "--limit" "50")
-                (list templedb-agent-executable "ai" "agent" "log" "--limit" "50")))
-         (output (with-temp-buffer
-                   (apply #'call-process (car cmd) nil t nil (cdr cmd))
-                   (buffer-string))))
-    (with-current-buffer (get-buffer-create "*Temple Agent Work Log*")
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert "#+TITLE: Temple Agent Work Log\n")
-        (when project (insert (format "#+SUBTITLE: Project: %s\n" project)))
-        (insert (format "#+DATE: %s\n\n" (format-time-string "%Y-%m-%d %H:%M")))
-        (if (string-match-p "No work log" output)
-            (insert "No entries yet. Work log entries are created automatically\nwhen agent runs complete.\n")
-          ;; Parse the CLI output into Org headings
-          (let ((lines (split-string output "\n" t)))
-            (dolist (line lines)
-              (cond
-               ;; Timestamp line: [2026-07-28 12:34] bza (completed $0.0234)
-               ((string-match "^\\[\\([^]]+\\)\\] \\([^ ]+\\) (\\(.*\\))" line)
-                (insert (format "* %s — %s (%s)\n"
-                                (match-string 2 line)
-                                (match-string 1 line)
-                                (match-string 3 line))))
-               ;; Question line
-               ((string-match "^  Q: \\(.*\\)" line)
-                (insert (format "  *Q:* %s\n" (match-string 1 line))))
-               ;; Summary line
-               ((string-match "^  \\(.*\\)" line)
-                (insert (format "  %s\n" (match-string 1 line))))
-               (t (insert "\n")))))))
-      (org-mode)
-      (goto-char (point-min))
-      (read-only-mode 1)
-      (display-buffer (current-buffer)))))
+  (let ((buf (get-buffer-create templedb-agent--work-log-buffer)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'templedb-agent-work-log-mode)
+        (templedb-agent-work-log-mode))
+      (when project (setq templedb-agent--work-log-project project))
+      (templedb-agent--work-log-render))
+    (display-buffer buf)))
 
 ;;;; Major mode
 

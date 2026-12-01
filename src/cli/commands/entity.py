@@ -4261,6 +4261,15 @@ WantedBy=timers.target
                 issues.append(f"{t}.{c}: could not re-check ({e})")
         return issues
 
+    # When the commit path stopped writing the 'DELETED' sentinel for a
+    # non-deleted state. Rows from commits before this are the known,
+    # unrepairable backlog; a row from after it means a write path is
+    # still bypassing the guard. Dated from the 2026-10-07 investigation
+    # that found the 124 rows and closed the path -- every row in the
+    # backlog is 2026-09-05 or older, which is the margin saying the
+    # fix held.
+    CONTENT_SENTINEL_FIXED_AT = '2026-10-07'
+
     def _check_file_states_have_recoverable_content(self):
         """Invariant: a non-deleted file state names content we still have.
 
@@ -4285,24 +4294,54 @@ WantedBy=timers.target
         This check is a ratchet against growth, and the commit path now
         refuses rather than writing the sentinel for a non-deleted
         state.
+
+        Which means it must only fire on rows the *fixed* path could have
+        written. It did not: it counted every historical row on every
+        run, so it sat permanently red on 102 unrepairable rows from
+        Jun-Sep 2026 and advised "this must not grow" with no record of
+        what it had grown from. A check that is always red reports
+        nothing -- growth from 102 to 103 looks exactly like the steady
+        state, which is the one event it exists to catch. It is also
+        unactionable by its own admission ("Not repairable"), so the
+        historical half was pure noise crowding out live findings.
+
+        The ratchet is the commit date, not a count. A count baseline
+        goes stale in the wrong direction: these rows disappear when
+        their commits are pruned (124 on 2026-10-07, 102 by 2026-11-28),
+        so a baseline of 124 would have silently tolerated 22 new ones.
+        A date cannot drift -- anything from a commit after the fix
+        landed is a real regression, however many old rows come and go.
         """
         from db_utils import query_all
+
         rows = query_all(
             """SELECT change_type, COUNT(*) AS n,
                       MIN(c.commit_timestamp) AS oldest,
-                      MAX(c.commit_timestamp) AS newest
+                      MAX(c.commit_timestamp) AS newest,
+                      SUM(CASE WHEN c.commit_timestamp >= ?
+                               THEN 1 ELSE 0 END) AS since_fix
                  FROM vcs_file_states v
                  JOIN vcs_commits c ON c.id = v.commit_id
                 WHERE v.change_type <> 'deleted'
                   AND (v.content_hash = 'DELETED'
                        OR v.content_hash IS NULL)
-                GROUP BY change_type ORDER BY n DESC""")
-        return [
-            f"{r['n']} '{r['change_type']}' file state(s) have no "
-            f"recoverable content hash ({r['oldest'][:10]}..{r['newest'][:10]}) "
-            f"— the commit recorded that the file had content and the "
-            f"content is gone. Not repairable; this must not grow"
-            for r in rows]
+                GROUP BY change_type ORDER BY n DESC""",
+            (self.CONTENT_SENTINEL_FIXED_AT,))
+
+        issues = []
+        for r in rows:
+            if not (r['since_fix'] or 0):
+                continue
+            issues.append(
+                f"{r['since_fix']} '{r['change_type']}' file state(s) "
+                f"committed since {self.CONTENT_SENTINEL_FIXED_AT[:10]} "
+                f"have no recoverable content hash — the commit recorded "
+                f"that the file had content and the content is gone, "
+                f"unrecoverably. The commit path is supposed to refuse "
+                f"this now, so a row here means a write path is bypassing "
+                f"it. ({r['n']} total including the unrepairable "
+                f"{r['oldest'][:10]}..{r['newest'][:10]} backlog)")
+        return issues
 
     def _check_active_files_have_current_content(self):
         """Invariant: an active project_files row has content behind it.
@@ -5092,6 +5131,13 @@ WantedBy=timers.target
                     f"acked (\"{r['subject']}\")")
         return issues
 
+    # How long a session with no process behind it must be idle before it
+    # is called abandoned. Six hours is longer than any gap inside a
+    # working session and far shorter than the days these actually sit
+    # for; the point is to exclude a session being driven right now
+    # through fresh shells, not to time anything precisely.
+    ACTIVE_SESSION_IDLE_GRACE_HOURS = 6
+
     def _check_active_sessions_have_live_processes(self):
         """Invariant: an active vcs_session has a process behind it.
 
@@ -5116,9 +5162,40 @@ WantedBy=timers.target
         rows is how work gets stranded and then reaped — session 1216 was
         ended by stale-timeout with uncommitted content in
         `file_contents`.
+
+        **`vcs_sessions.pid` alone is not liveness.** It records whatever
+        process ran `vcs session start`, and under the agent CLI that is
+        a Bash tool-call shell which exits seconds later — the same fact
+        CLAUDE.md documents for staging ("each agent Bash tool call gets
+        a fresh shell with a fresh session-leader PID"). Probing it meant
+        every agent-created session was flagged the moment it was
+        created and stayed flagged forever. On 2026-11-28 this check
+        listed 43 sessions and not one of the 43 recorded pids was
+        alive, including the session that run was actively committing
+        through; following the advice would have ended live sessions.
+        That is worse than silence, because the operator who trusts it
+        once stops trusting the rest of the output.
+
+        So probe the process that actually tracks the session, and
+        require idleness as well:
+
+        * `claude-code-agent-<N>` names are minted by the agent provider
+          with N = the serving backend's pid. That backend is what the
+          session's life follows, so it is the pid to test — not the
+          shell recorded in the row.
+        * A session named explicitly (`--name agent-foo`) is addressed
+          by name through TEMPLEDB_SESSION across any number of shells,
+          so its recorded pid is incidental by construction. For those,
+          liveness has to come from activity.
+
+        Activity is the max of its commits, its staged rows' mtimes and
+        its checkout syncs. A session idle past the grace window with no
+        process behind it is genuinely abandoned; one that wrote a
+        commit a minute ago is not, whatever its recorded pid says.
         """
         from db_utils import query_all
         import os
+        import re
         import socket
         this_host = socket.gethostname()
         rows = query_all(
@@ -5126,7 +5203,27 @@ WantedBy=timers.target
                       (SELECT COUNT(*) FROM vcs_working_state
                         WHERE staged_by_session_id = s.id
                           AND state != 'unmodified')
-                        AS staged_rows
+                        AS staged_rows,
+                      MAX(COALESCE(
+                          (SELECT MAX(commit_timestamp) FROM vcs_commits
+                            WHERE session_id = s.id), ''),
+                          COALESCE(
+                          (SELECT MAX(last_modified) FROM vcs_working_state
+                            WHERE staged_by_session_id = s.id), ''),
+                          COALESCE(
+                          (SELECT MAX(last_sync_at) FROM checkouts
+                            WHERE session_id = s.id), ''),
+                          s.started_at) AS last_active,
+                      CAST((julianday('now') - julianday(MAX(COALESCE(
+                          (SELECT MAX(commit_timestamp) FROM vcs_commits
+                            WHERE session_id = s.id), ''),
+                          COALESCE(
+                          (SELECT MAX(last_modified) FROM vcs_working_state
+                            WHERE staged_by_session_id = s.id), ''),
+                          COALESCE(
+                          (SELECT MAX(last_sync_at) FROM checkouts
+                            WHERE session_id = s.id), ''),
+                          s.started_at))) * 24 AS INTEGER) AS idle_hours
                  FROM vcs_sessions s
                 WHERE ended_at IS NULL
                   AND pid IS NOT NULL
@@ -5136,18 +5233,36 @@ WantedBy=timers.target
         )
         issues = []
         for r in rows:
+            # The pid whose life the session actually follows. For an
+            # agent-provider session that is the backend named in the
+            # row's own name; the recorded pid is a dead shell either way.
+            m = re.search(r'claude-code-agent-(\d+)$', r['name'] or '')
+            tracked = int(m.group(1)) if m else None
+
             # /proc is the authority; os.kill(pid, 0) would also answer
             # but raises for a live process owned by another user, which
             # would read as "alive" for the wrong reason.
-            if os.path.exists(f"/proc/{r['pid']}"):
+            if tracked is not None and os.path.exists(f"/proc/{tracked}"):
                 continue
+            if tracked is None and os.path.exists(f"/proc/{r['pid']}"):
+                continue
+
+            # Recent activity outranks a missing process: a session being
+            # driven by name through fresh shells has no process of its
+            # own to find.
+            idle = r['idle_hours'] or 0
+            if idle < self.ACTIVE_SESSION_IDLE_GRACE_HOURS:
+                continue
+
             staged = r['staged_rows'] or 0
             urgency = (f", holding {staged} staged row(s)" if staged
                        else "")
+            gone = (f"backend PID {tracked} is gone" if tracked is not None
+                    else f"no process behind it (recorded PID {r['pid']})")
             issues.append(
                 f"session #{r['id']} ('{r['name'] or 'unnamed'}') is "
-                f"active but PID {r['pid']} is gone "
-                f"(started {r['started_at']}){urgency}. "
+                f"active but {gone} and it has been idle {idle}h "
+                f"(last activity {r['last_active']}){urgency}. "
                 f"End it with `templedb vcs session end {r['id']}`"
                 + (" — it names any divergent file first." if staged
                    else "."))
@@ -5318,20 +5433,39 @@ WantedBy=timers.target
         detail = (f"{wal} is {size / 1e9:.2f} GB / ~{frames:,} frames "
                   f"(budget {self.WAL_BUDGET_BYTES / 1e6:.0f} MB){ratio}")
 
-        # Name the processes holding the DB open, oldest first. The old
-        # message said "a reader is pinning checkpoints" and stopped,
-        # which is the fact without the actionable half -- the operator
-        # still had to find the reader by hand, and on 2026-10-04 that
-        # took a /proc sweep to discover three `ai agent serve` processes
-        # holding 13, 9 and 2 connections. The oldest holder is the one
-        # that matters: a PASSIVE checkpoint stalls at the oldest open
-        # snapshot, so that is the process whose exit releases the file.
-        holders = self._wal_holders()
-        if holders:
-            detail += ". Holding the DB open (oldest first): " + "; ".join(
-                f"pid {p} {name} (since {since})" for p, name, since in holders)
-            detail += (". The oldest is the likely pin — a PASSIVE "
-                       "checkpoint cannot advance past its snapshot")
+        # Name the processes actually holding a read mark, measured from
+        # the -shm read marks joined to /proc/locks -- the same source
+        # `admin db check` uses, now shared rather than reimplemented.
+        #
+        # This check used to guess instead, from "the oldest process with
+        # the database open is probably the pin". That is wrong whenever
+        # the oldest holder is long-lived but idle, which here it always
+        # was: it named pid 2175 (`ai mcp daemon`) holding nothing but
+        # the lock byte every connection holds, while the real pin sat in
+        # two `ai agent serve --stdio` processes further down. An
+        # operator sent at the wrong pid restarts the wrong thing, sees
+        # the WAL keep growing, and reasonably concludes the remediation
+        # does not work. The pin behind that advice went eight sightings
+        # before anyone identified its holder.
+        from db_utils import wal_pin_holders
+        marks = wal_pin_holders(DB_PATH)
+        if marks:
+            detail += ". Holding a read mark: " + "; ".join(
+                f"frame {frame:,} pid {pid} {cmd}"
+                for frame, pid, cmd in marks)
+            detail += (". The LOWEST frame is the one holding the line — "
+                       "a PASSIVE checkpoint cannot advance past it, and "
+                       "releasing a higher one only moves the limit up to "
+                       "the next. Restart that holder")
+        else:
+            # No read mark and an oversized WAL is a different situation:
+            # nothing is pinning, so the file is merely un-truncated
+            # rather than un-checkpointable. Saying so keeps the operator
+            # from hunting a holder that does not exist. Falling back to
+            # the open-handle list here would re-introduce exactly the
+            # wrong-pid advice this replaced.
+            detail += (". No process holds a read mark, so nothing is "
+                       "pinning it — the file is simply un-truncated")
         detail += (". `PRAGMA wal_checkpoint(TRUNCATE)` reclaims it once "
                    "nothing pins it; journal_size_limit keeps it bounded "
                    "afterwards")
@@ -5665,6 +5799,31 @@ WantedBy=timers.target
                 issues.append(f"{fname}: could not compare ({type(e).__name__}: {e})")
                 continue
             except Exception as e:
+                # The grammar can go missing at PARSE time, not just at
+                # import: `nix_ast_parser` imports cleanly and then
+                # raises FileNotFoundError("tree-sitter-nix grammar not
+                # found") when actually asked to parse. The top-of-
+                # function import guard only covers the import, so this
+                # landed in the branch below and the check reported
+                # "configuration.nix: could not compare" as a VIOLATION
+                # of the invariant -- for both files, on every run.
+                #
+                # It is not a violation. The docstring's own rule is that
+                # absence of a parser is not evidence of drift, and an
+                # inability to measure is not a measurement. Printing an
+                # install instruction in the drift column also crowds out
+                # the real drift this check exists to surface.
+                #
+                # Skipped rather than reported, matching the import guard
+                # and the no-root-for-scope branch above, with a log line
+                # so the gap is findable rather than merely silent.
+                if (isinstance(e, (FileNotFoundError, ImportError))
+                        or 'grammar not found' in str(e).lower()):
+                    logger.info(
+                        "generated_file_matches_generator cannot verify "
+                        "%s: %s. The invariant is unverified, not "
+                        "satisfied.", fname, e)
+                    continue
                 issues.append(f"{fname}: could not compare ({type(e).__name__}: {e})")
                 continue
             if on_disk is None or from_db is None:
@@ -5957,61 +6116,13 @@ WantedBy=timers.target
             f"TEMPLEDB_CRSQLITE_PATH overrides the search"
         ]
 
-    def _wal_holders(self):
-        """(pid, short-name, start-time) for processes with the DB open.
-
-        Linux-only and best-effort by construction: /proc may not exist,
-        a pid can vanish mid-scan, and another user's fds are not
-        readable. Every one of those is a reason to report less, never to
-        fail a check that is otherwise correct.
-
-        Does not try to say WHICH holder pins the WAL. That needs each
-        connection's read snapshot, which is not observable from outside
-        the process; start order is the honest proxy and is labelled as
-        one.
-        """
-        # os and DB_PATH are imported by the caller, not at module
-        # scope; without these two lines this function raised NameError
-        # into its own `except Exception` and silently reported no
-        # holders at all, which is exactly the shape of bug it exists to
-        # help diagnose.
-        import glob
-        import os
-        from pathlib import Path
-        from config import DB_PATH
-        out = []
-        try:
-            target = os.path.realpath(DB_PATH)
-            for fddir in glob.glob('/proc/[0-9]*/fd'):
-                pid = fddir.split('/')[2]
-                try:
-                    for fd in os.listdir(fddir):
-                        try:
-                            if os.path.realpath(f"{fddir}/{fd}") == target:
-                                break
-                        except OSError:
-                            continue
-                    else:
-                        continue
-                    proc = Path(fddir).parent
-                    cmd = (proc / 'cmdline').read_bytes().replace(b'\0', b' ')
-                    name = cmd.decode('utf-8', 'replace').strip()
-                    # Store paths make every python process look alike.
-                    name = ' '.join(
-                        w for w in name.split()
-                        if not w.startswith('/nix/store/'))[:40] or 'python'
-                    out.append((int(pid), name,
-                                str(proc.stat().st_mtime)))
-                except (OSError, PermissionError):
-                    continue
-            # Resolve start times to something readable, oldest first.
-            import datetime
-            out = [(p, n, datetime.datetime.fromtimestamp(float(t))
-                    .strftime('%m-%d %H:%M')) for p, n, t in out]
-            out.sort(key=lambda r: r[2])
-        except Exception:
-            return []
-        return out[:5]
+    # `_wal_holders` lived here: an open-file-handle sweep that ranked
+    # holders by start time and called the oldest "the likely pin". It was
+    # the only caller's only source and it was wrong -- read-mark
+    # ownership is not correlated with start order -- so it was removed
+    # rather than kept as a fallback, which would have meant the check
+    # could still emit the wrong pid. `db_utils.wal_pin_holders` measures
+    # it instead.
 
     # Tuning for _check_no_new_unmaintained_columns. Module-level because
     # migrations/123's seed was generated with these exact values -- change
@@ -6861,13 +6972,31 @@ WantedBy=timers.target
                 # `ingest all` run twice against a File delta of 13, no
                 # movement either time.
                 if ent_n > src_n:
+                    # Only name prune-orphans for a kind it can actually
+                    # take. It is gated on `_ORPHAN_SOURCES` and exits
+                    # with "No orphan rule for kind(s): X" otherwise, so
+                    # for Commit, AgentSession and ToolCall this advice
+                    # was a command that could not run -- the operator
+                    # follows it, gets a refusal, and has nothing else to
+                    # go on. Verified 2026-11-28 against both Commit and
+                    # AgentSession.
+                    if kind in self._ORPHAN_SOURCES:
+                        remedy = (f"Run `templedb entity prune-orphans "
+                                  f"--kind {kind}` to preview, then "
+                                  f"`--apply`")
+                    else:
+                        remedy = (f"There is no orphan rule for {kind}, so "
+                                  f"`prune-orphans` will refuse it — a kind "
+                                  f"is only prunable once its external_ref "
+                                  f"can be mapped back to a source row "
+                                  f"unambiguously. Add one to "
+                                  f"`_ORPHAN_SOURCES` or leave these; they "
+                                  f"are stale graph nodes, not lost data")
                     issues.append(
                         f"{kind}: {ent_n} entities vs {src_n} source rows "
                         f"(delta {delta}) — {delta} entit(ies) outlived "
                         f"their source row. `ingest all` will NOT fix this; "
-                        f"it never deletes. Run "
-                        f"`templedb entity prune-orphans --kind {kind}` to preview, "
-                        f"then `--apply`"
+                        f"it never deletes. {remedy}"
                     )
                 else:
                     issues.append(
@@ -6915,6 +7044,45 @@ WantedBy=timers.target
                    SELECT 1 FROM vcs_sessions s
                     WHERE CAST(s.id AS TEXT) = e.external_ref)
         """,
+        # Commit external_ref is '<project-slug>/<commit_hash>'. Commits
+        # do get removed -- a project re-import or a pruned branch takes
+        # them -- and entity_counts_match_source_tables was naming this
+        # kind in its remedy while `prune-orphans` refused it for want of
+        # a rule here. 14 stale nodes on 2026-11-28.
+        'Commit': """
+            SELECT e.id, e.external_ref, e.label, e.source_authority
+              FROM entities e
+             WHERE e.kind = 'Commit'
+               AND NOT EXISTS (
+                   SELECT 1 FROM vcs_commits c
+                     JOIN projects p ON p.id = c.project_id
+                    WHERE e.external_ref = p.slug || '/' || c.commit_hash)
+        """,
+        # AgentSession external_ref is agent_sessions.session_uuid, not
+        # its integer id -- the uuid is what survives a provider restart.
+        # `ai agent gc --apply` deletes these rows, so the graph side
+        # accumulates: 162 stale nodes against 515 live sessions on
+        # 2026-11-28, the largest orphan population of any kind.
+        'AgentSession': """
+            SELECT e.id, e.external_ref, e.label, e.source_authority
+              FROM entities e
+             WHERE e.kind = 'AgentSession'
+               AND NOT EXISTS (
+                   SELECT 1 FROM agent_sessions s
+                    WHERE s.session_uuid = e.external_ref)
+        """,
+        # ToolCall external_ref is tool_calls.id. By far the biggest kind
+        # in the graph (~65k), and its rows go when `ai agent gc` takes
+        # the run that owned them, so the orphan count climbs steadily:
+        # 215 on 2026-11-28.
+        'ToolCall': """
+            SELECT e.id, e.external_ref, e.label, e.source_authority
+              FROM entities e
+             WHERE e.kind = 'ToolCall'
+               AND NOT EXISTS (
+                   SELECT 1 FROM tool_calls t
+                    WHERE CAST(t.id AS TEXT) = e.external_ref)
+        """,
     }
 
     def graph_prune_orphans(self, args) -> int:
@@ -6946,7 +7114,24 @@ WantedBy=timers.target
 
         total = 0
         for kind in kinds:
-            rows = query_all(self._ORPHAN_SOURCES[kind])
+            # Isolate each rule. A rule names a source table and column,
+            # and not every database has every one of them -- an older
+            # install, a partially-migrated one, or a test fixture built
+            # from a narrower schema. Without this, one rule referencing
+            # a missing column aborted the entire command, so adding the
+            # AgentSession rule (agent_sessions.session_uuid) broke every
+            # no-`--kind` run against a DB without that column. Skipping
+            # the kind we cannot evaluate and pruning the rest is strictly
+            # better than pruning nothing, and saying which one was
+            # skipped keeps it from looking like "no orphans".
+            try:
+                rows = query_all(self._ORPHAN_SOURCES[kind])
+            except Exception as e:
+                logger.warning(
+                    "%s: cannot evaluate its orphan rule against this "
+                    "database (%s) — skipped, NOT reported as clean",
+                    kind, e)
+                continue
             if not rows:
                 print(f"{kind}: no orphans")
                 continue

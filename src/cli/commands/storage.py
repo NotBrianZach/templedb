@@ -34,7 +34,11 @@ def register(cli):
                               default=30, help=(
                                   'Also keep anything newer than N days '
                                   '(default 30). Union with --keep-last, '
-                                  'not intersection'))
+                                  'not intersection. Age comes from the '
+                                  'timestamp in the filename, falling back '
+                                  'to mtime — a bulk copy resets mtime and '
+                                  'made this window keep 2 GB of nine-month-'
+                                  'old backups'))
     prune_parser.add_argument('--dir', help='Backup directory override')
     prune_parser.add_argument('--pattern',
                               help='Glob (default templedb_backup_*.sqlite)')
@@ -47,6 +51,18 @@ def register(cli):
     prune_parser.add_argument('--apply', action='store_true',
                               help='Delete them (default: dry run)')
     cli.commands['storage.backup.prune'] = backup_cmd.prune
+
+    # Separate from `prune` because no keep policy applies: an orphaned
+    # -wal has no database to belong to. `prune` used to create these by
+    # unlinking only the `.sqlite` its glob matched.
+    sidecar_parser = backup_sub.add_parser(
+        'prune-sidecars',
+        help='Delete -wal/-shm files whose database is gone')
+    sidecar_parser.add_argument('--dir', help='Backup directory override')
+    sidecar_parser.add_argument('--apply', action='store_true',
+                                help='Delete them (default: dry run)')
+    cli.commands['storage.backup.prune-sidecars'] = \
+        backup_cmd.prune_orphan_sidecars
 
     restore_parser = backup_sub.add_parser('restore', help='Restore database from local backup')
     restore_parser.add_argument('path', help='Backup file path')

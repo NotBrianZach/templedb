@@ -162,11 +162,52 @@ def _work_dir_lock_path(project_slug: str, work_dir: str) -> Path:
     return Path('/tmp') / f"templedb-deploy-{project_slug}-{digest}.lock"
 
 
+def _fhs_work_dir(project_slug: str) -> Path:
+    """The FHS deploy working directory for a project.
+
+    Deploys build here rather than in the materialized checkout, because the
+    checkout is not a place a build can run: lock_checkout() chmods every file
+    under it to 0444, untracked ones included, so a build there fails on its
+    own toolchain rather than on anything it compiled. woofs_projects
+    deployment 476 (2026-12-01) is that failure — exit 126 out of
+    node_modules/.bin/webpack, "Permission denied" — and its dist/ was
+    unwritable behind it for the same reason.
+    """
+    return (
+        Path(os.path.expanduser("~")) / ".local" / "share" / "templedb"
+        / "fhs-deployments" / project_slug / "working"
+    )
+
+
+def _resolve_work_dir(project_slug: str, working_dir: str) -> str:
+    """Absolute directory to build in, for a configured working_dir.
+
+    An absolute working_dir is taken as written — that is how every deploy
+    config that names one (bza's '…/fhs-deployments/bza/working/frontend')
+    already works, and it stays the escape hatch for a tree TempleDB does not
+    manage.
+
+    A relative one means a subpath *of the project*, and is resolved against
+    the project's FHS working dir. It used to resolve against the caller's
+    cwd, which is a different thing entirely: woofs_projects was configured
+    `working_dir: "."`, so `templedb deploy project` built wherever it was
+    invoked from, and invoked from the checkout — the obvious place to run it
+    — it built inside the read-only tree and died exit 126. cwd is not a
+    deploy input; two callers in different directories must not build two
+    different trees from one config.
+    """
+    if os.path.isabs(os.path.expanduser(working_dir)):
+        return os.path.expanduser(working_dir)
+    return os.path.normpath(
+        os.path.join(str(_fhs_work_dir(project_slug)), working_dir)
+    )
+
+
 @dataclass
 class AppDeployConfig:
     """Deploy configuration stored in projects.deployment_config JSON."""
     platform: str                     # cloudflare-workers, vercel, docker, custom
-    working_dir: str                  # absolute path to project working dir
+    working_dir: str                  # abs path, or a subpath of the project's FHS working dir (see _resolve_work_dir)
     build_cmd: str                    # e.g. "npm run build:cf"
     deploy_cmd: str                   # e.g. "npx wrangler deploy"
     pre_deploy_test: Optional[str] = None   # e.g. "templedb test bza --production"
@@ -374,7 +415,7 @@ class AppDeployService(BaseService):
         work_path = Path(work_dir)
         # The FHS deploy path pattern is:
         #   ~/.local/share/templedb/fhs-deployments/{slug}/working[/subdir]
-        fhs_base = real_home / ".local" / "share" / "templedb" / "fhs-deployments" / project_slug / "working"
+        fhs_base = _fhs_work_dir(project_slug)
         if work_path != fhs_base and str(work_path).startswith(str(fhs_base)):
             subdir = work_path.relative_to(fhs_base)
             src_dir = checkout_base / subdir
@@ -490,13 +531,29 @@ class AppDeployService(BaseService):
                       f"Set it with: templedb deploy project {project_slug} --init"
             )
 
-        work_dir = config.working_dir
+        work_dir = _resolve_work_dir(project_slug, config.working_dir)
         if not os.path.isdir(work_dir):
-            return AppDeployResult(
-                success=False,
-                duration_seconds=time.time() - start,
-                error=f"Working directory not found: {work_dir}"
-            )
+            # A derived path is ours to create: it is the FHS working dir, it
+            # does not exist until a first deploy puts it there, and
+            # _sync_from_checkout is what fills it. Refusing here would make
+            # the first deploy of every project fail on a directory TempleDB
+            # itself owns. An absolute path the config named is a different
+            # promise — if that tree is missing, the config is wrong, and
+            # silently creating an empty one would build nothing and ship it.
+            if os.path.isabs(os.path.expanduser(config.working_dir)):
+                return AppDeployResult(
+                    success=False,
+                    duration_seconds=time.time() - start,
+                    error=f"Working directory not found: {work_dir}"
+                )
+            try:
+                os.makedirs(work_dir, exist_ok=True)
+            except OSError as e:
+                return AppDeployResult(
+                    success=False,
+                    duration_seconds=time.time() - start,
+                    error=f"Could not create working directory {work_dir}: {e}"
+                )
 
         fd, holder = self._acquire_work_dir_lock(project_slug, work_dir, target)
         if holder:
@@ -512,7 +569,7 @@ class AppDeployService(BaseService):
             )
         try:
             return self._deploy_locked(
-                project_slug, config, target, dry_run, skip_tests
+                project_slug, config, target, dry_run, skip_tests, work_dir
             )
         finally:
             # Releases the lock. The kernel would do it at process exit anyway,
@@ -523,14 +580,20 @@ class AppDeployService(BaseService):
                 os.close(fd)
 
     def _deploy_locked(self, project_slug: str, config: AppDeployConfig,
-                       target: str, dry_run: bool,
-                       skip_tests: bool) -> AppDeployResult:
+                       target: str, dry_run: bool, skip_tests: bool,
+                       work_dir: Optional[str] = None) -> AppDeployResult:
         """The deploy pipeline. Call it through deploy(), which holds the
-        working-directory lock for the length of it."""
+        working-directory lock for the length of it.
+
+        work_dir comes from the caller because deploy() resolved it to take
+        the lock, and the lock is keyed on the resolved path: re-deriving it
+        here would be a second chance to disagree about which tree is locked.
+        """
         from services.deployment_tracking_service import DeploymentTrackingService
 
         start = time.time()
-        work_dir = config.working_dir
+        if work_dir is None:
+            work_dir = _resolve_work_dir(project_slug, config.working_dir)
 
         # Sync source files from materialized checkout to deploy working dir.
         # The checkout is the source of truth (materialized from DB); the FHS

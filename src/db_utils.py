@@ -101,6 +101,106 @@ def safe_copy_db(src=None, dst=None):
         source.close()
 
 
+def pid_cmdline(pid) -> str:
+    """The templedb subcommand a pid is running, or '?' if unreadable.
+
+    Everything before the arguments is noise here: every one of these
+    processes is the same interpreter running the same launcher out of
+    the same store path, so a prefix-truncated cmdline printed six
+    identical-looking lines. The role (`ai agent serve --stdio`, `gui`,
+    `ai mcp daemon`) is the whole point, so drop the interpreter and
+    script and keep the rest.
+    """
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            parts = [p for p in fh.read().split(b"\0") if p]
+    except Exception:
+        return "?"
+    argv = [p.decode(errors="replace") for p in parts]
+    for i, a in enumerate(argv):
+        if a.endswith(".py") or a.endswith("templedb"):
+            argv = argv[i + 1:]
+            break
+    else:
+        argv = argv[1:]
+    return " ".join(argv)[:60] or "?"
+
+
+def wal_pin_holders(db_path) -> list:
+    """Name the processes actually holding a WAL read mark.
+
+    This is a measurement, not a guess. The guess it replaces -- "the
+    oldest process with the database open is probably the pin" -- was
+    wrong in the way that matters: it blamed an `ai mcp daemon` holding
+    only the lock byte that *every* connection holds, while the real pin
+    belonged to two `ai agent serve --stdio` processes further down the
+    list. An operator sent at the wrong pid restarts the wrong thing,
+    sees the WAL keep growing, and concludes the tool is broken. That
+    cost eight sightings of one pin before anyone identified the holder.
+
+    Two sources, joined:
+
+    * The -shm file's WalCkptInfo. Two 48-byte WalIndexHdr copies come
+      first, so nBackfill sits at offset 96 and aReadMark[0..4] at
+      100..119. A mark of 0xFFFFFFFF is an unused slot; anything below
+      mxFrame is a snapshot holding the checkpoint there.
+    * /proc/locks. SQLite takes a POSIX read lock on one byte per read
+      mark -- aLock[3+i], i.e. byte 123+i -- and the kernel records the
+      owning pid. Fields are 1-indexed as
+      `id: POSIX ADVISORY READ <pid> <maj>:<min>:<inode> <start> <end>`,
+      so the pid is field 5 and dev:inode is field 6. Getting those two
+      transposed is why this looked impossible at first.
+
+    Returns [(frame, pid, cmdline)] for marks below mxFrame, lowest
+    frame first -- the lowest is the one holding the line, and releasing
+    a higher one only moves the limit up to the next. Empty on any
+    failure, including a non-Linux host with no /proc: a health check
+    reports less rather than breaking.
+    """
+    import struct
+
+    marks = []
+    try:
+        with open(f"{db_path}-shm", "rb") as fh:
+            b = fh.read(160)
+        if len(b) < 132:
+            return []
+        mx, = struct.unpack_from("<I", b, 16)
+        read_marks = struct.unpack_from("<5I", b, 100)
+    except Exception:
+        return []
+
+    try:
+        shm_ino = str(os.stat(f"{db_path}-shm").st_ino)
+    except Exception:
+        return []
+
+    by_byte = {}
+    try:
+        with open("/proc/locks") as fh:
+            for line in fh:
+                f = line.split()
+                if len(f) < 8:
+                    continue
+                if f[5].rsplit(":", 1)[-1] != shm_ino:
+                    continue
+                try:
+                    start = int(f[6])
+                except ValueError:
+                    continue
+                by_byte.setdefault(start, []).append(f[4])
+    except Exception:
+        return []
+
+    for i, frame in enumerate(read_marks):
+        if frame == 0xFFFFFFFF or frame == 0 or frame >= mx:
+            continue
+        for pid in by_byte.get(123 + i, []):
+            marks.append((frame, pid, pid_cmdline(pid)))
+    marks.sort(key=lambda t: t[0])
+    return marks
+
+
 # Thread-local storage for connections
 _thread_local = threading.local()
 

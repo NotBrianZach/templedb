@@ -3,9 +3,11 @@
 Unified Backup Commands - Local and Cloud backups
 Consolidates system.py (backup/restore) and cloud_backup.py
 """
+import re
 import sys
 import sqlite3
 import shutil
+import time
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
@@ -106,6 +108,65 @@ class BackupCommands(Command):
         except sqlite3.Error:
             return False
 
+    # `templedb_backup_YYYYMMDD_HHMMSS.sqlite`, the name `local_backup`
+    # and `gcs_push` both write. Anchored so a stray digit run elsewhere
+    # in the name cannot match.
+    _NAME_STAMP = re.compile(r'_(\d{8})_(\d{6})(?=\.|$)')
+
+    @classmethod
+    def _backup_age(cls, p: Path):
+        """(epoch, source) for a backup's age — filename first, mtime second.
+
+        mtime alone is not a backup's age. Any bulk copy, rsync without
+        -t, restore-from-archive or filesystem migration rewrites it,
+        and every file involved then looks newly created at once. That is
+        not hypothetical: on 2026-11-23 six backups from Feb-Jul 2026
+        (2.07 GB) had mtimes of 2026-10-29/11-08 because they had been
+        copied in a batch, so a 30-day window counted all six as fresh.
+        `prune` reported "delete 0" and `local_backups_within_budget`
+        stayed green, in a directory holding 2 GB of files nobody could
+        restore a useful state from. Three separate runs re-measured that
+        same "delete 0" over five days.
+
+        The filename carries the real creation time and we write it
+        ourselves, so prefer it and keep mtime as the fallback for
+        anything hand-renamed or from another producer. Returning the
+        source alongside matters: it is the difference between "this is
+        19 days old" and "this file's mtime says 19 days and its name
+        says 9 months", and the operator deleting it deserves to know
+        which one the policy acted on.
+        """
+        m = cls._NAME_STAMP.search(p.name)
+        if m:
+            try:
+                return (datetime.strptime(m.group(1) + m.group(2),
+                                          "%Y%m%d%H%M%S").timestamp(),
+                        'name')
+            except ValueError:
+                pass
+        try:
+            return (p.stat().st_mtime, 'mtime')
+        except OSError:
+            # Unreadable: treat as brand new so the policy keeps it. A
+            # file we cannot stat is not one to delete on a guess.
+            return (time.time(), 'unknown')
+
+    @staticmethod
+    def _sidecars(p: Path):
+        """The -wal/-shm companions of a backup that exist on disk.
+
+        SQLite leaves these beside a copied database, and prune only ever
+        unlinked the `.sqlite` the glob matched, so they accumulated
+        orphaned: 20 of each against 19 databases on 2026-11-28, one pair
+        whose database had been pruned two months earlier. They are
+        typically 0 bytes, so this is clutter rather than space — but an
+        orphaned -wal is also a trap, because pointing SQLite at a
+        restored database with a stale -wal beside it is how you get a
+        silently wrong read.
+        """
+        return [s for s in (p.with_name(p.name + "-wal"),
+                            p.with_name(p.name + "-shm")) if s.exists()]
+
     def prune(self, args) -> int:
         """Delete old local backups under an explicit keep policy.
 
@@ -119,6 +180,9 @@ class BackupCommands(Command):
         a file survives if it is among the newest N *or* inside the day
         window. Intersection would let `--keep-days 7` silently discard
         every restore point during a quiet fortnight.
+
+        Ages by the timestamp in the filename, not mtime — see
+        `_backup_age` for the 2.07 GB this hid.
         """
         backup_dir = Path(getattr(args, 'dir', None)
                           or Path(DB_PATH).parent / "backups")
@@ -133,13 +197,25 @@ class BackupCommands(Command):
                          "--keep-last and/or --keep-days")
             return 2
 
-        import time
         pattern = getattr(args, 'pattern', None) or 'templedb_backup_*.sqlite'
-        files = sorted((p for p in backup_dir.glob(pattern) if p.is_file()),
-                       key=lambda p: p.stat().st_mtime, reverse=True)
+        matched = [p for p in backup_dir.glob(pattern) if p.is_file()]
+        age = {p: self._backup_age(p) for p in matched}
+        files = sorted(matched, key=lambda p: age[p][0], reverse=True)
         if not files:
             print(f"No files matching {pattern} in {backup_dir}")
             return 0
+
+        # Everything the pattern cannot see. `templedb_premig_verified
+        # .sqlite` is 642 MB and has never matched the default glob, so
+        # three runs reported the directory "pruned" while it sat there.
+        # Naming it is not an offer to delete it -- it is off-pattern for
+        # a reason -- but a prune that silently ignores a third of the
+        # directory reads as a prune that found nothing to do.
+        unseen = sorted(
+            (p for p in backup_dir.iterdir()
+             if p.is_file() and p not in set(matched)
+             and not p.name.endswith(("-wal", "-shm"))),
+            key=lambda p: p.name)
 
         # Integrity changes the policy, it does not just annotate it. A
         # survey of this directory found 3 of the 6 files the date-based
@@ -173,7 +249,7 @@ class BackupCommands(Command):
             # Union, deliberately: newest-N OR within-window. With
             # --verify, the N counts only restorable files.
             if (keep_last and restorable_kept < keep_last) or \
-               (cutoff is not None and p.stat().st_mtime >= cutoff):
+               (cutoff is not None and age[p][0] >= cutoff):
                 keep.append(p)
                 restorable_kept += 1
             else:
@@ -184,9 +260,25 @@ class BackupCommands(Command):
 
         print(f"{backup_dir}")
         print(f"  {len(files)} file(s), {gb(files):.1f} GB")
+        if unseen:
+            print(f"  {len(unseen)} file(s) outside {pattern}, "
+                  f"{gb(unseen):.1f} GB — not considered: "
+                  + ", ".join(p.name for p in unseen[:3])
+                  + (f", +{len(unseen) - 3} more" if len(unseen) > 3 else ""))
         print(f"  policy: keep newest {keep_last}"
               f"{' restorable' if verify else ''}"
-              f"{f' or newer than {keep_days}d' if keep_days else ''}")
+              f"{f' or newer than {keep_days}d' if keep_days else ''}"
+              f", aged by filename timestamp")
+        # Call out the files whose two ages disagree enough to change the
+        # answer. This is the line that would have ended the "delete 0"
+        # confusion on sight, instead of over five days and three runs.
+        skewed = [p for p in files
+                  if age[p][1] == 'name'
+                  and abs(age[p][0] - p.stat().st_mtime) > 86400]
+        if skewed:
+            print(f"  {len(skewed)} file(s) have an mtime newer than their "
+                  f"name by more than a day — a bulk copy reset the clock; "
+                  f"mtime would have kept them")
         print(f"  keep {len(keep)} ({gb(keep):.1f} GB), "
               f"delete {len(drop)} ({gb(drop):.1f} GB)"
               + (f" — {len(corrupt)} of them corrupt ({gb(corrupt):.1f} GB)"
@@ -196,7 +288,10 @@ class BackupCommands(Command):
             return 0
         for p in drop[:8]:
             tag = ' [corrupt]' if p in corrupt else ''
-            print(f"    - {p.name}{tag}")
+            src = '' if age[p][1] == 'name' else f' [age from {age[p][1]}]'
+            extra = self._sidecars(p)
+            side = f' (+{len(extra)} sidecar)' if extra else ''
+            print(f"    - {p.name}{tag}{src}{side}")
         if len(drop) > 8:
             print(f"    … and {len(drop) - 8} more")
 
@@ -221,8 +316,19 @@ class BackupCommands(Command):
                          "producer before deleting anything.")
             return 2
 
-        freed, failed = 0, 0
+        freed, failed, sidecars = 0, 0, 0
         for p in drop:
+            # Sidecars first: if the unlink below fails we have removed a
+            # -wal from beside a database that is still there, which is
+            # recoverable. The other order leaves an orphaned -wal whose
+            # database is gone, which is what littered this directory.
+            for s in self._sidecars(p):
+                try:
+                    freed += s.stat().st_size
+                    s.unlink()
+                    sidecars += 1
+                except OSError as e:
+                    logger.warning("Could not delete %s: %s", s.name, e)
             try:
                 size = p.stat().st_size
                 p.unlink()
@@ -230,8 +336,58 @@ class BackupCommands(Command):
             except OSError as e:
                 logger.warning("Could not delete %s: %s", p.name, e)
                 failed += 1
-        print(f"\nDeleted {len(drop) - failed} file(s), "
-              f"freed {freed / 1073741824:.1f} GB."
+        print(f"\nDeleted {len(drop) - failed} file(s)"
+              + (f" and {sidecars} sidecar(s)" if sidecars else "")
+              + f", freed {freed / 1073741824:.1f} GB."
+              + (f" {failed} could not be removed." if failed else ""))
+        return 0
+
+    def prune_orphan_sidecars(self, args) -> int:
+        """Delete -wal/-shm files whose database is gone.
+
+        Separate from `prune` because these are not covered by any keep
+        policy: there is nothing to keep. An orphaned -wal has no
+        database to belong to, cannot be restored from, and is a hazard
+        if a file with the matching name ever reappears — SQLite would
+        replay it. 2026-11-28 had one such pair, left when its database
+        was pruned on 2026-09-30 by the code that only unlinked the
+        `.sqlite`.
+        """
+        backup_dir = Path(getattr(args, 'dir', None)
+                          or Path(DB_PATH).parent / "backups")
+        if not backup_dir.is_dir():
+            print(f"No backup directory at {backup_dir}")
+            return 0
+
+        orphans = []
+        for p in sorted(backup_dir.iterdir()):
+            if not p.is_file() or not p.name.endswith(("-wal", "-shm")):
+                continue
+            base = p.with_name(p.name.rsplit("-", 1)[0])
+            if not base.exists():
+                orphans.append(p)
+
+        if not orphans:
+            print(f"{backup_dir}\n  No orphaned -wal/-shm files.")
+            return 0
+
+        total = sum(p.stat().st_size for p in orphans)
+        print(f"{backup_dir}")
+        print(f"  {len(orphans)} orphaned sidecar(s), {total / 1e6:.1f} MB")
+        for p in orphans:
+            print(f"    - {p.name}")
+        if not getattr(args, 'apply', False):
+            print("\nDry run. Re-run with --apply to delete these.")
+            return 0
+
+        failed = 0
+        for p in orphans:
+            try:
+                p.unlink()
+            except OSError as e:
+                logger.warning("Could not delete %s: %s", p.name, e)
+                failed += 1
+        print(f"\nDeleted {len(orphans) - failed} sidecar(s)."
               + (f" {failed} could not be removed." if failed else ""))
         return 0
 
