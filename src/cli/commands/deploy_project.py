@@ -59,7 +59,7 @@ def _deploy_or_init(args) -> int:
 
 
 def _deploy(args) -> int:
-    from services.app_deploy_service import AppDeployService
+    from services.app_deploy_service import AppDeployService, _resolve_work_dir
 
     slug = getattr(args, 'slug', None)
     if not slug:
@@ -79,7 +79,10 @@ def _deploy(args) -> int:
         return 1
 
     print(f"{'[DRY RUN] ' if dry_run else ''}Deploying {slug} → {target} ({config.platform})")
-    print(f"  Working dir: {config.working_dir}")
+    # The resolved path, not config.working_dir: a config that reads "." was
+    # printed back as "." while the build ran somewhere else entirely, and the
+    # banner is where a caller checks which tree is about to be rebuilt.
+    print(f"  Working dir: {_resolve_work_dir(slug, config.working_dir)}")
     print()
 
     result = service.deploy(slug, target=target, dry_run=dry_run,
