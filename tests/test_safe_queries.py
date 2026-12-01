@@ -25,8 +25,19 @@ from conftest import test_project, query_one, execute
 
 
 @pytest.fixture
-def safe_queries():
-    """Provide SafeQueries instance"""
+def safe_queries(bootstrap_schema):
+    """Provide SafeQueries instance, against a schema that exists.
+
+    `bootstrap_schema` is a real dependency, not decoration: every
+    SafeQueries method resolves a project before it does anything, so
+    `projects` has to be there. Tests that took only this fixture --
+    `test_invalid_project_slug_raises_error` here, and its twin in
+    test_safe_file_queries.py -- passed only when some *other* test had
+    already built the schema in the shared DB, and failed with
+    "no such table: projects" whenever collection order put them first.
+    Declaring it here rather than on the two tests also covers the next
+    one someone writes.
+    """
     return SafeQueries()
 
 

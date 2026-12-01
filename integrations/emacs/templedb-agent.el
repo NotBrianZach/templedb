@@ -47,8 +47,11 @@
   :group 'templedb-agent)
 
 (defcustom templedb-agent-default-provider "claude-code"
-  "Default AI provider for new sessions."
-  :type '(choice (const "fake") (const "claude-code"))
+  "Default AI provider for new sessions.
+`openrouter' reaches non-Claude models but has NO tools — it can
+converse, not act. See `templedb-agent-new-openrouter', which picks a
+model as well, rather than setting this and losing tools everywhere."
+  :type '(choice (const "fake") (const "claude-code") (const "openrouter"))
   :group 'templedb-agent)
 
 (defcustom templedb-agent-permission-mode "bypassPermissions"
@@ -844,6 +847,12 @@ Set in the overseer buffer, which other code finds by exact name.")
 (defvar-local templedb-agent--project-stats nil
   "Cached project stats. Alist of (slug . plist) with :files :commits :envs.")
 (defvar-local templedb-agent--provider nil "Provider name.")
+(defvar-local templedb-agent--model nil
+  "Model id for this session, or nil for the provider's default.
+Buffer-local rather than read from `templedb-agent-default-model' at
+send time, so that one openrouter buffer on a cheap model and another on
+an expensive one can coexist — which is the main thing anyone wants a
+470-model provider for.")
 (defvar-local templedb-agent--process nil "Agent serve process.")
 (defvar-local templedb-agent--request-id 0 "Request ID counter.")
 (defvar-local templedb-agent--pending-requests nil "Pending (id . callback) alist.")
@@ -1320,7 +1329,9 @@ Must be called from the command loop, never from a process filter."
     (insert "| =SPC a T A o=    | Open session by id                        |\n")
     (insert "| =SPC a T A l=    | List sessions (RET/k/K/g inside)          |\n")
     (insert "| =SPC a T A ?=    | Ask agent about symbol at point           |\n")
-    (insert "| =SPC a T A L=    | Show agent work log (g/P/L/RET/? inside)  |\n\n")
+    (insert "| =SPC a T A L=    | Show agent work log (g/P/L/RET/? inside)  |\n")
+    (insert "| =M-x …-openrouter= | New session on a non-Claude model (no    |\n")
+    (insert "|                  | tools — converses, cannot act)            |\n\n")
 
     (insert "| Marker              | Where             | Meaning                              |\n")
     (insert "|---------------------+-------------------+--------------------------------------|\n")
@@ -2045,12 +2056,55 @@ Bound to \\[templedb-agent-reload-from-checkout] in
     (setq templedb-agent-permission-mode "plan")
     (message "Plan mode ON (read-only)")))
 
+(defconst templedb-agent--claude-models '("sonnet" "opus" "haiku")
+  "Model aliases the `claude' CLI accepts.")
+
+(defun templedb-agent--models-for-provider (provider &optional refresh)
+  "Candidate model ids for PROVIDER.
+OpenRouter's catalogue is fetched (and cached); claude-code's aliases
+are a fixed list, because the CLI resolves them itself and there is no
+endpoint to ask."
+  (if (equal provider "openrouter")
+      (templedb-agent--openrouter-models refresh)
+    templedb-agent--claude-models))
+
 (defun templedb-agent-set-model (model)
-  "Set the MODEL for this session."
+  "Switch this session to MODEL, effective from the next turn.
+
+Completes against the session's own provider: OpenRouter's live
+catalogue for an `openrouter' session, the `claude' CLI's aliases
+otherwise. A prefix argument re-fetches the catalogue.
+
+This used to assign `templedb-agent-default-model' and nothing else — a
+global consulted only when a session is *created*. Pressing it in a
+live buffer therefore changed nothing about that session while printing
+\"Model: opus\", which is a worse outcome than having no key at all. It
+now goes through `session.set_model', and the service refuses while a
+run is in flight rather than splitting one turn's output and cost
+across two model ids."
   (interactive
-   (list (completing-read "Model: " '("sonnet" "opus" "haiku") nil nil)))
-  (setq templedb-agent-default-model model)
-  (message "Model: %s" model))
+   (list (completing-read
+          "Model: "
+          (templedb-agent--models-for-provider
+           templedb-agent--provider current-prefix-arg)
+          nil nil)))
+  (if (not templedb-agent--session-id)
+      ;; No session yet: the global default is the only thing that can
+      ;; carry a choice forward, and here it genuinely does.
+      (progn
+        (setq templedb-agent--model model
+              templedb-agent-default-model model)
+        (message "Model for the next session: %s" model))
+    (templedb-agent--send
+     "session.set_model"
+     `((session_id . ,templedb-agent--session-id)
+       (model . ,model))
+     (lambda (result)
+       (let ((session (alist-get 'session result)))
+         (setq templedb-agent--model (alist-get 'model session))
+         (templedb-agent--render-buffer)
+         (message "Model: %s (from the next turn)"
+                  (alist-get 'model session)))))))
 
 (defun templedb-agent-refresh ()
   "Refresh the buffer from database state."
@@ -2430,8 +2484,16 @@ on screen."
   "Create a new session in BUF."
   (templedb-agent--send
    "session.create"
-   `((provider . ,templedb-agent--provider)
-     (project . ,templedb-agent--project))
+   ;; `model' is sent only when one is chosen: the protocol passes it
+   ;; straight to `create_session', and a nil there is what lets each
+   ;; provider apply its own default. It was never sent at all before,
+   ;; which is why `agent_sessions.model' was NULL on 560 rows.
+   (append
+    `((provider . ,templedb-agent--provider)
+      (project . ,templedb-agent--project))
+    (when (or templedb-agent--model templedb-agent-default-model)
+      `((model . ,(or templedb-agent--model
+                      templedb-agent-default-model)))))
    (lambda (result)
      (when (buffer-live-p buf)
        (with-current-buffer buf
@@ -2531,26 +2593,18 @@ anchors show up in the buffer."
           (insert text "\n\n"))))))
 
 (defun templedb-agent--wait-and-create-session (buf &optional attempts)
-  "Wait for the agent process to be ready, then create a session."
+  "Wait for the agent process to be ready, then create a session.
+Delegates the request itself to `templedb-agent--do-create-session'.
+The two were byte-identical copies of the same `session.create' call,
+which is how the model parameter came to be added to one of them and not
+the other — the bug that fix is for is exactly this shape."
   (let ((n (or attempts 0)))
     (if (and (buffer-live-p buf)
              (with-current-buffer buf
                (and templedb-agent--process
                     (process-live-p templedb-agent--process))))
         (with-current-buffer buf
-          (templedb-agent--send
-           "session.create"
-           `((provider . ,templedb-agent--provider)
-             (project . ,templedb-agent--project))
-           (lambda (result)
-             (when (buffer-live-p buf)
-               (with-current-buffer buf
-                 (setq templedb-agent--session-id (alist-get 'id result))
-                 (templedb-agent--retitle-buffer)
-                 (templedb-agent--render-buffer)
-                 (templedb-agent--set-now "Ready")
-                 (message "Temple Agent session %d created"
-                          templedb-agent--session-id))))))
+          (templedb-agent--do-create-session buf))
       (if (< n 10)
           (run-at-time 0.2 nil
                        (lambda ()
@@ -2559,12 +2613,112 @@ anchors show up in the buffer."
           (with-current-buffer buf
             (templedb-agent--set-now "Failed to start agent process")))))))
 
+(defvar templedb-agent--openrouter-models nil
+  "Cached `ai agent models --json' ids. Nil until the first lookup.")
+
+(defun templedb-agent--openrouter-models (&optional refresh)
+  "Model ids available on OpenRouter, cached for the Emacs session.
+REFRESH re-fetches. Cached because the call is a ~900 KB HTTP round trip
+through the CLI and the catalogue does not move inside one sitting, and
+because `completing-read' would otherwise pay for it on every keystroke
+of a `completing-read-function' that re-filters eagerly."
+  (when (or refresh (null templedb-agent--openrouter-models))
+    (setq templedb-agent--openrouter-models
+          (let ((json (with-temp-buffer
+                        (if (zerop (call-process
+                                    templedb-agent-executable nil t nil
+                                    "--json" "ai" "agent" "models"))
+                            (buffer-string)
+                          ""))))
+            (and (not (string-empty-p json))
+                 (condition-case nil
+                     (mapcar (lambda (m) (alist-get 'id m))
+                             (append (json-read-from-string json) nil))
+                   (error nil))))))
+  templedb-agent--openrouter-models)
+
 ;;;###autoload
-(defun templedb-agent-new (project)
-  "Start a new Temple Agent session for PROJECT.
-If PROJECT has a recent session, offers to resume it."
+(defun templedb-agent-new-openrouter (project model)
+  "Start a Temple Agent session for PROJECT on a non-Claude MODEL.
+Completes MODEL against OpenRouter's live catalogue; with a prefix
+argument, re-fetches it first.
+
+This provider has NO tools — it can read the conversation and answer,
+but it cannot run commands, read files or query the database. Use it for
+a second opinion, for triaging a long paste, or for the models that have
+no CLI of their own; use `templedb-agent-new' when the agent has to do
+something."
   (interactive
-   (list (completing-read "Project: " (templedb-agent--project-slugs) nil nil)))
+   (let* ((project (completing-read "Project: "
+                                    (templedb-agent--project-slugs) nil nil))
+          (models (templedb-agent--openrouter-models current-prefix-arg)))
+     (unless models
+       (user-error
+        "Could not read the OpenRouter catalogue — try `templedb ai agent models'"))
+     (list project (completing-read "Model: " models nil t))))
+  (templedb-agent--perspective-enter
+   (templedb-agent--perspective-name project nil))
+  (let* ((buf-name (templedb-agent--buffer-name project))
+         (buf (get-buffer-create buf-name)))
+    (switch-to-buffer buf)
+    (templedb-agent-mode)
+    (setq templedb-agent--project project)
+    (setq templedb-agent--projects (list project))
+    (setq templedb-agent--context-config nil)
+    (templedb-agent--ensure-context-config project)
+    (setq templedb-agent--provider "openrouter")
+    (setq templedb-agent--model model)
+    (templedb-agent--render-buffer)
+    (templedb-agent--set-now (format "Starting %s (no tools)..." model))
+    (templedb-agent--start-process)
+    ;; Deliberately NOT `--wait-then-check-or-create': that offers to
+    ;; resume the project's most recent session, which is almost always a
+    ;; claude-code one. Resuming it here would silently ignore the model
+    ;; just chosen and hand back a different provider's conversation.
+    (templedb-agent--wait-and-create-session buf)))
+
+(defun templedb-agent--providers ()
+  "Enabled provider names, as the DB has them.
+Read rather than hardcoded so a provider row added by a migration shows
+up without an Emacs change."
+  (or (with-temp-buffer
+        (when (zerop (call-process templedb-agent-executable nil t nil
+                                   "--json" "ai" "agent" "providers"))
+          (condition-case nil
+              (mapcar (lambda (p) (alist-get 'name p))
+                      (append (json-read-from-string (buffer-string)) nil))
+            (error nil))))
+      ;; The CLI may predate `ai agent providers' (it needs a rebuild),
+      ;; so fall back to the names that have existed since 073 plus the
+      ;; one this file knows about.
+      '("claude-code" "openrouter" "fake")))
+
+(defun templedb-agent--read-provider-and-model ()
+  "Prompt for a provider and a model, returning (PROVIDER MODEL).
+MODEL is nil when the user accepts the provider's default."
+  (let* ((provider (completing-read
+                    "Provider: " (templedb-agent--providers) nil t
+                    templedb-agent-default-provider))
+         (models (templedb-agent--models-for-provider provider))
+         (model (completing-read
+                 (format "Model (empty = %s default): " provider)
+                 (or models '()) nil nil)))
+    (list provider (and (not (string-empty-p model)) model))))
+
+;;;###autoload
+(defun templedb-agent-new (project &optional provider model)
+  "Start a new Temple Agent session for PROJECT.
+If PROJECT has a recent session, offers to resume it.
+
+With a prefix argument, also prompts for PROVIDER and MODEL — the way
+to start a session on a non-Claude model without leaving this command.
+Note that a tool-less provider such as `openrouter' cannot edit or run
+anything; `templedb-agent-new-openrouter' says so in its own docstring
+and skips the resume offer, which is usually what you want."
+  (interactive
+   (append
+    (list (completing-read "Project: " (templedb-agent--project-slugs) nil nil))
+    (when current-prefix-arg (templedb-agent--read-provider-and-model))))
   ;; Enter the layout first so the buffer is born in it. The name is the
   ;; project alone for now; `--retitle-buffer' adds the id and the title
   ;; as the session acquires them.
@@ -2578,12 +2732,21 @@ If PROJECT has a recent session, offers to resume it."
     (setq templedb-agent--projects (list project))
     (setq templedb-agent--context-config nil)
     (templedb-agent--ensure-context-config project)
-    (setq templedb-agent--provider templedb-agent-default-provider)
+    (setq templedb-agent--provider (or provider
+                                       templedb-agent-default-provider))
+    (setq templedb-agent--model model)
     (templedb-agent--render-buffer)
-    (templedb-agent--set-now "Starting agent...")
+    (templedb-agent--set-now
+     (if model (format "Starting %s on %s..." templedb-agent--provider model)
+       "Starting agent..."))
     (templedb-agent--start-process)
-    ;; Check for existing session to resume
-    (templedb-agent--wait-then-check-or-create buf project)))
+    ;; Check for existing session to resume -- but only when no provider
+    ;; or model was asked for. The resume offer hands back the project's
+    ;; most recent session, which carries its OWN provider and model, so
+    ;; accepting it would silently discard the choice just made.
+    (if (or provider model)
+        (templedb-agent--wait-and-create-session buf)
+      (templedb-agent--wait-then-check-or-create buf project))))
 
 (defun templedb-agent--wait-and-open-session (buf session-id &optional attempts)
   "Wait for the agent process, then open a session."

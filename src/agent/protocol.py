@@ -196,6 +196,7 @@ class ProtocolServer:
         handlers = {
             "provider.doctor": self._handle_doctor,
             "session.create": self._handle_session_create,
+            "session.set_model": self._handle_session_set_model,
             "session.open": self._handle_session_open,
             "session.list": self._handle_session_list,
             "session.close": self._handle_session_close,
@@ -237,6 +238,27 @@ class ProtocolServer:
             model=params.get("model"),
         )
         self._respond(request_id, result=session)
+
+    def _handle_session_set_model(self, request_id, params):
+        """Switch a live session's model, effective next turn.
+
+        Emacs had `templedb-agent-set-model' bound to `, M' long before
+        this existed, and it only assigned a global defcustom consulted
+        at session-create time -- so pressing it in a live buffer
+        changed nothing about that session and said "Model: opus"
+        anyway. This is the method that makes the key mean what it says.
+        """
+        session_id = params.get("session_id")
+        model = params.get("model")
+        if not session_id:
+            self._respond(request_id, error="session_id required")
+            return
+        try:
+            session = self.service.set_session_model(session_id, model)
+        except ValueError as e:
+            self._respond(request_id, error=str(e))
+            return
+        self._respond(request_id, result={"session": session})
 
     def _handle_session_open(self, request_id, params):
         session_id = params.get("session_id")

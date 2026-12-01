@@ -64,6 +64,45 @@ def _resolve_cwd(session, context):
     return None
 
 
+def _provider_config(provider_row):
+    """Decode `agent_providers.config_json` into a dict.
+
+    Every caller used to instantiate providers with `config=None`, so the
+    column existed and was never read — `ClaudeCodeProvider` has looked
+    for `config["executable"]` since it was written and has always fallen
+    through to `_find_claude()` instead. That was invisible because the
+    fallback is correct for claude. It is not correct for a provider whose
+    model, endpoint and token caps live in that column, so the config is
+    threaded through now rather than left as a decorative schema.
+
+    A malformed blob is logged and treated as empty: a provider that
+    starts with defaults is better than a session that cannot open
+    because someone fat-fingered JSON in a table nobody reads.
+    """
+    if not provider_row:
+        return None
+    raw = provider_row.get("config_json")
+    config = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError) as e:
+            logger.warning("provider %r has unparseable config_json: %s",
+                           provider_row.get("name"), e)
+            parsed = None
+        if isinstance(parsed, dict):
+            config = parsed
+        elif parsed is not None:
+            logger.warning("provider %r config_json is %s, expected an object",
+                           provider_row.get("name"), type(parsed).__name__)
+    # `executable` lives in its own column; folding it in means a provider
+    # only has to look in one place for it.
+    executable = provider_row.get("executable")
+    if executable and "executable" not in config:
+        config["executable"] = executable
+    return config or None
+
+
 def _get_provider(provider_kind, config=None):
     """Instantiate a provider by kind."""
     if provider_kind == "fake":
@@ -71,6 +110,9 @@ def _get_provider(provider_kind, config=None):
     elif provider_kind == "claude_code":
         from agent.providers.claude_code import ClaudeCodeProvider
         return ClaudeCodeProvider(config)
+    elif provider_kind == "openrouter":
+        from agent.providers.openrouter import OpenRouterProvider
+        return OpenRouterProvider(config)
     else:
         raise ValueError(f"Unknown provider kind: {provider_kind}")
 
@@ -117,7 +159,8 @@ class AgentService:
         if not provider_row:
             return {"ok": False, "error": f"Provider '{provider_name}' not found"}
         try:
-            provider = _get_provider(provider_row["provider_kind"])
+            provider = _get_provider(provider_row["provider_kind"],
+                                     _provider_config(provider_row))
             return provider.doctor()
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -137,10 +180,22 @@ class AgentService:
                                        title=title, model=model)
 
         # Instantiate provider
-        provider = _get_provider(session["provider_kind"])
+        provider = _get_provider(session["provider_kind"],
+                                 _provider_config(store.get_provider(provider_name)))
         result = provider.start(model=model)
         if result.get("external_session_id"):
             store.update_session_external_id(session["id"], result["external_session_id"])
+        # Record the model the provider actually settled on, so a reopen
+        # resumes the same one. Callers that pass model=None get the
+        # provider's default written back rather than a NULL that the next
+        # `open_session` has to re-resolve — and which, on a provider with
+        # 469 models to choose from, it could resolve differently after a
+        # config change. `agent_sessions.model` was all-NULL across 560
+        # rows before this (doctor's no_new_unmaintained_columns flagged
+        # it), because nothing ever wrote to it.
+        chosen_model = result.get("model") or model
+        if chosen_model and chosen_model != session.get("model"):
+            store.update_session_model(session["id"], chosen_model)
 
         self._providers[session["id"]] = provider
         return store.get_session(session["id"])
@@ -152,7 +207,9 @@ class AgentService:
             raise ValueError(f"Session {session_id} not found")
 
         if session["id"] not in self._providers:
-            provider = _get_provider(session["provider_kind"])
+            provider = _get_provider(
+                session["provider_kind"],
+                _provider_config(store.get_provider(session["provider_name"])))
             provider.start(session_external_id=session.get("external_session_id"),
                            model=session.get("model"))
             self._providers[session["id"]] = provider
@@ -166,6 +223,42 @@ class AgentService:
                                    error_text="Session reopened after interruption")
 
         return store.get_session(session["id"])
+
+    def set_session_model(self, session_id, model):
+        """Switch a session to MODEL from the next turn onwards.
+
+        Both providers make this cheap and safe: `start()` only records
+        the model (claude_code puts it in argv per send; openrouter puts
+        it in the request body), so re-calling it on the cached instance
+        is enough and no subprocess or remote state is disturbed. The
+        provider is re-`start`ed rather than rebuilt so that anything
+        else it is holding -- claude_code's session id, in particular --
+        survives the switch.
+
+        Refuses while a run is active. Changing the model underneath a
+        turn in flight would attribute half the output and all of the
+        cost to whichever id happened to be set when the work log row
+        was written.
+        """
+        session = store.get_session(session_id)
+        if not session:
+            raise ValueError(f"Session {session_id} not found")
+        if not model or not str(model).strip():
+            raise ValueError("model must be a non-empty string")
+        model = str(model).strip()
+
+        if self._active_run.get(session_id):
+            raise ValueError(
+                "a run is active on this session; cancel it or wait for it "
+                "to finish before switching model")
+
+        provider = self._providers.get(session_id)
+        if provider:
+            provider.start(
+                session_external_id=session.get("external_session_id"),
+                model=model)
+        store.update_session_model(session_id, model)
+        return store.get_session(session_id)
 
     def list_sessions(self, project_slug=None, status=None, limit=50,
                       provider_name=None, min_msgs=0, newer_than_days=None):
@@ -321,6 +414,13 @@ class AgentService:
         # templedb_ask_user MCP tool reads that to route asks back here.
         context = dict(context) if context else {}
         context["agent_session_id"] = session_id
+
+        # The session's project, for providers that resolve credentials or
+        # config per project. `openrouter` needs it because the stored
+        # OPENROUTER_API_KEY secrets here are project-scoped rather than
+        # global, so a global-only lookup finds nothing.
+        if session.get("project_slug"):
+            context.setdefault("project_slug", session["project_slug"])
 
         # Create placeholder assistant message for streaming
         assistant_msg = store.add_message(session_id, ROLE_ASSISTANT, "", run_id=run_id)

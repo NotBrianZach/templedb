@@ -15,6 +15,77 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from cli.core import Command
 
+# Provider kinds whose tool calls a PreToolUse hook can intercept, and
+# therefore the only ones a run policy means anything on. Keyed on kind
+# rather than name so a second claude-code row (a different executable,
+# say) is covered without editing this.
+#
+# This is the single fact that decides whether `--policy` is accepted,
+# whether a task may carry one, and whether a provider can be asked to
+# do work rather than just talk about it.
+_TOOL_CAPABLE_KINDS = frozenset({"claude_code"})
+
+# What `agent_tasks.policy` holds for a task on a tool-less provider.
+#
+# NULL would be the natural spelling, but that column is
+# `TEXT NOT NULL DEFAULT 'commit'` (migration 144) and SQLite cannot
+# drop a NOT NULL without rebuilding the table -- which, on a table the
+# deployed binary writes to between now and the next rebuild, is a worse
+# trade than a sentinel.
+#
+# It must not be one of `guard.POLICIES`: the point is that `task show`
+# cannot read as an enforced guarantee. `tick` translates it back to
+# None before the provider ever sees it, so no hook is ever asked to
+# enforce `none`, and `--policy` does not accept it (argparse `choices`
+# are the real policies).
+_POLICY_NONE = "none"
+
+
+def _provider_kind(provider_name):
+    """Kind for an enabled provider name; None if there is no such row.
+
+    `None` for the name means claude-code, which is `_execute_run`'s
+    default and what every caller predating multi-provider support got.
+    """
+    if not provider_name:
+        return "claude_code"
+    from db_utils import query_one
+    row = query_one(
+        "SELECT provider_kind FROM agent_providers "
+        "WHERE name = ? AND enabled = 1", (provider_name,))
+    return row["provider_kind"] if row else None
+
+
+def _provider_has_tools(provider_name):
+    """Whether a run on this provider can call tools under a guard."""
+    return _provider_kind(provider_name) in _TOOL_CAPABLE_KINDS
+
+
+def _check_provider(provider_name):
+    """None if the provider is usable, else a message saying why not.
+
+    Validated at the CLI boundary rather than left to `create_session`,
+    which raises deep in the service and surfaces as a traceback.
+    Listing the available names is the part that actually helps.
+    """
+    if not provider_name:
+        return None
+    if _provider_kind(provider_name) is not None:
+        return None
+    from db_utils import query_all
+    names = [r["name"] for r in query_all(
+        "SELECT name FROM agent_providers WHERE enabled = 1 ORDER BY name")]
+    return (f"no enabled provider named {provider_name!r} "
+            f"(have: {', '.join(names)})")
+
+
+def _policy_refusal(provider_name):
+    """Why a policy cannot apply to this provider."""
+    return (f"--policy applies only to providers whose tools a PreToolUse "
+            f"hook can intercept; {provider_name!r} is "
+            f"{_provider_kind(provider_name)!r}, has no tools, and nothing "
+            f"would enforce it")
+
 
 class AgentCommands(Command):
     """Temple Agent CLI commands."""
@@ -40,6 +111,94 @@ class AgentCommands(Command):
             server.run()
         except KeyboardInterrupt:
             pass
+        return 0
+
+    def providers(self, args):
+        """List registered agent providers and whether they have tools.
+
+        `doctor --provider NAME` needed a name you could only get by
+        reading a migration, and the Emacs provider picker needs the
+        list at runtime so a row added by a migration appears without an
+        Emacs change.
+        """
+        from db_utils import query_all
+        rows = query_all(
+            "SELECT name, provider_kind, executable, enabled, config_json "
+            "FROM agent_providers ORDER BY id")
+        for r in rows:
+            r["has_tools"] = r["provider_kind"] in _TOOL_CAPABLE_KINDS
+        if getattr(args, 'json', False):
+            print(json.dumps(rows))
+            return 0
+        print(f"{'name':<14} {'kind':<14} {'tools':<6} {'on':<3} default model")
+        print(f"{'-' * 14} {'-' * 14} {'-' * 6} {'-' * 3} {'-' * 24}")
+        for r in rows:
+            model = "-"
+            if r["config_json"]:
+                try:
+                    model = (json.loads(r["config_json"]) or {}).get(
+                        "default_model") or "-"
+                except (TypeError, ValueError):
+                    model = "(bad config_json)"
+            print(f"{r['name']:<14} {r['provider_kind']:<14} "
+                  f"{'yes' if r['has_tools'] else 'no':<6} "
+                  f"{'yes' if r['enabled'] else 'no':<3} {model}")
+        print("\ntools=no means the provider can converse but not act: no "
+              "file reads,\nno commands, no MCP tools — and --policy is "
+              "refused on it, because the\nguard is a PreToolUse hook with "
+              "nothing to intercept.")
+        return 0
+
+    def models(self, args):
+        """List the OpenRouter model catalogue.
+
+        Discovery, not decoration: `--provider openrouter --model X` is
+        unusable without a way to find out what X can be, and there are
+        ~470 of them. Prints id, context window and price per million
+        tokens, which is the set of facts a choice actually turns on.
+        """
+        from agent.providers.openrouter import fetch_catalogue, DEFAULT_MODEL
+
+        try:
+            rows = fetch_catalogue(search=getattr(args, 'search', None))
+        except Exception as e:
+            print(f"error: could not fetch the catalogue: {e}",
+                  file=sys.stderr)
+            return 1
+
+        limit = getattr(args, 'limit', None)
+        shown = rows[:limit] if limit else rows
+
+        if getattr(args, 'json', False):
+            print(json.dumps(shown))
+            return 0
+
+        if not rows:
+            print("No models matched.")
+            return 0
+
+        def money(v):
+            if v is None:
+                return "-"
+            # Sub-cent prices are the common case; two decimals would
+            # render most of the catalogue as "$0.00" and make the
+            # cheap models indistinguishable from the free ones.
+            return f"${v:.4f}" if v < 1 else f"${v:.2f}"
+
+        print(f"{'model':<46} {'ctx':>9} {'in/Mtok':>10} {'out/Mtok':>10}")
+        print(f"{'-' * 46} {'-' * 9} {'-' * 10} {'-' * 10}")
+        for r in shown:
+            ctx = f"{r['context']:,}" if r.get("context") else "-"
+            mark = " *" if r["id"] == DEFAULT_MODEL else ""
+            print(f"{r['id'][:46]:<46} {ctx:>9} "
+                  f"{money(r['prompt_cost']):>10} "
+                  f"{money(r['completion_cost']):>10}{mark}")
+        if limit and len(rows) > limit:
+            # Never let a cap read as the whole catalogue.
+            print(f"\n{len(shown)} of {len(rows)} shown "
+                  f"(--limit {limit}); use --search to narrow.")
+        else:
+            print(f"\n{len(rows)} models. * = current default.")
         return 0
 
     def doctor(self, args):
@@ -795,7 +954,7 @@ class AgentCommands(Command):
 
     def _execute_run(self, prompt, project=None, policy=None, model=None,
                      session_id=None, max_runtime_sec=3600, title=None,
-                     quiet=False):
+                     quiet=False, provider=None):
         """Drive one headless run to completion.
 
         The core of autonomy, and deliberately thin: `AgentService`
@@ -826,7 +985,7 @@ class AgentCommands(Command):
                 session = service.open_session(int(session_id))
             else:
                 session = service.create_session(
-                    provider_name="claude-code",
+                    provider_name=provider or "claude-code",
                     project_slug=project,
                     title=title or "autonomous run",
                     model=model,
@@ -916,11 +1075,36 @@ class AgentCommands(Command):
                   file=sys.stderr)
             return 1
 
-        policy = getattr(args, 'policy', None) or DEFAULT_POLICY
-        if policy not in POLICIES:
-            print(f"error: unknown policy {policy!r} "
-                  f"(choose from {', '.join(POLICIES)})", file=sys.stderr)
+        # Validate the provider for the same reason the slug is validated
+        # below: `create_session` raises deep inside the service on an
+        # unknown name, which surfaces as a traceback rather than a usage
+        # error. Naming the available ones is the useful part.
+        provider = getattr(args, 'provider', None)
+        err = _check_provider(provider)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
             return 1
+
+        # A policy is enforced by a Claude Code PreToolUse hook. On any
+        # other provider the flag would be accepted and then enforce
+        # nothing, which is worse than refusing it: an operator who typed
+        # `--policy readonly` is entitled to assume it holds. Hence the
+        # parser default is None -- it has to stay possible to tell "did
+        # not ask" from "asked for the default".
+        explicit_policy = getattr(args, 'policy', None)
+        if not _provider_has_tools(provider):
+            if explicit_policy:
+                print(f"error: {_policy_refusal(provider)}", file=sys.stderr)
+                return 1
+            # Not DEFAULT_POLICY: recording a policy that no hook backs
+            # would put a guarantee in the work log that was never made.
+            policy = None
+        else:
+            policy = explicit_policy or DEFAULT_POLICY
+            if policy not in POLICIES:
+                print(f"error: unknown policy {policy!r} "
+                      f"(choose from {', '.join(POLICIES)})", file=sys.stderr)
+                return 1
 
         # Validate the slug rather than letting it fall through.
         # `create_session` silently leaves project_id NULL for an unknown
@@ -941,6 +1125,7 @@ class AgentCommands(Command):
             max_runtime_sec=getattr(args, 'timeout', 3600),
             title=getattr(args, 'title', None),
             quiet=getattr(args, 'quiet', False),
+            provider=provider,
         )
 
         if getattr(args, 'json', False):
@@ -1000,9 +1185,28 @@ class AgentCommands(Command):
                   file=sys.stderr)
             return 1
 
-        if args.policy not in POLICIES:
-            print(f"error: unknown policy {args.policy!r}", file=sys.stderr)
+        provider = getattr(args, 'provider', None)
+        err = _check_provider(provider)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
             return 1
+
+        # Same rule as `run`: a policy on a tool-less provider is a
+        # promise nothing keeps. Here it is worth refusing twice over,
+        # because a task row outlives the shell that wrote it -- whoever
+        # reads `task show` in a month would see `policy: readonly` and
+        # reasonably believe it.
+        policy = getattr(args, 'policy', None)
+        if not _provider_has_tools(provider):
+            if policy:
+                print(f"error: {_policy_refusal(provider)}", file=sys.stderr)
+                return 1
+            policy = _POLICY_NONE
+        else:
+            policy = policy or 'commit'
+            if policy not in POLICIES:
+                print(f"error: unknown policy {policy!r}", file=sys.stderr)
+                return 1
         if args.project and not query_one(
                 "SELECT id FROM projects WHERE slug = ?", (args.project,)):
             print(f"error: no project with slug {args.project!r}",
@@ -1022,13 +1226,18 @@ class AgentCommands(Command):
             name=args.name,
             prompt=prompt,
             project_slug=args.project,
-            policy=args.policy,
+            policy=policy,
             model=getattr(args, 'model', None),
+            provider=provider,
             cadence_sec=cadence,
             max_runtime_sec=getattr(args, 'timeout', 3600),
             notify=getattr(args, 'notify', 'error'),
         )
-        print(f"task {task_id} ({args.name}) added — policy={args.policy} "
+        # `policy`, not `args.policy`: the resolved value is what landed
+        # in the row, and echoing the raw argument printed "None" for a
+        # tool-less provider where the row says "none".
+        print(f"task {task_id} ({args.name}) added — "
+              f"provider={provider or 'claude-code'} policy={policy} "
               f"cadence={cadence or 'once'}")
         return 0
 
@@ -1068,11 +1277,16 @@ class AgentCommands(Command):
         if getattr(args, 'json', False):
             print(json.dumps(task, default=str))
             return 0
-        for key in ("id", "name", "project_slug", "policy", "model",
-                    "cadence_sec", "enabled", "max_runtime_sec", "notify",
-                    "next_run_at", "claimed_at", "claimed_by", "last_run_at",
-                    "last_status", "last_session_id", "run_count",
-                    "fail_count", "created_at"):
+        for key in ("id", "name", "project_slug", "provider", "policy",
+                    "model", "cadence_sec", "enabled", "max_runtime_sec",
+                    "notify", "next_run_at", "claimed_at", "claimed_by",
+                    "last_run_at", "last_status", "last_session_id",
+                    "run_count", "fail_count", "created_at"):
+            if key == "provider":
+                # NULL is meaningful here rather than missing, and
+                # printing a bare "None" would read as unconfigured.
+                print(f"  {key:16} {task.get('provider') or 'claude-code'}")
+                continue
             print(f"  {key:16} {task[key]}")
         if task["last_error"]:
             print(f"  {'last_error':16} {task['last_error']}")
@@ -1123,11 +1337,45 @@ class AgentCommands(Command):
                 return 1
             fields['name'] = args.name
 
+        # Provider first: whether a policy is legal depends on it, and
+        # --provider and --policy can arrive in the same invocation.
+        if getattr(args, 'provider', None):
+            err = _check_provider(args.provider)
+            if err:
+                print(f"error: {err}", file=sys.stderr)
+                return 1
+            fields['provider'] = args.provider
+
+        # `.get` not `[...]`: a DB that has not run migration 146 yet has
+        # no such column, and that should read as "claude-code" rather
+        # than raise.
+        effective_provider = fields.get('provider') or task.get('provider')
         if getattr(args, 'policy', None):
+            if not _provider_has_tools(effective_provider):
+                print(f"error: {_policy_refusal(effective_provider)}",
+                      file=sys.stderr)
+                return 1
             if args.policy not in POLICIES:
                 print(f"error: unknown policy {args.policy!r}", file=sys.stderr)
                 return 1
             fields['policy'] = args.policy
+        elif 'provider' in fields and not _provider_has_tools(args.provider) \
+                and task.get('policy') not in (None, _POLICY_NONE):
+            # Moving an existing task to a tool-less provider would
+            # otherwise leave its old policy in the row, where
+            # `task show` reads as an enforced guarantee. Clear it with
+            # the move.
+            fields['policy'] = _POLICY_NONE
+            print(f"note: cleared policy {task['policy']!r} — "
+                  f"{args.provider!r} has no tools to guard")
+        elif 'provider' in fields and _provider_has_tools(args.provider) \
+                and task.get('policy') == _POLICY_NONE:
+            # The reverse move: a task coming back to a tool-capable
+            # provider needs a real policy, and silently running it
+            # unguarded is the wrong default.
+            fields['policy'] = 'commit'
+            print(f"note: set policy 'commit' — {args.provider!r} has tools, "
+                  f"so the run needs a guard (change it with --policy)")
 
         if getattr(args, 'project', None):
             if not query_one("SELECT id FROM projects WHERE slug = ?",
@@ -1247,10 +1495,18 @@ class AgentCommands(Command):
             result = self._execute_run(
                 prompt=task["prompt"],
                 project=task["project_slug"],
-                policy=task["policy"],
+                # A tool-less provider has no hook to enforce a policy,
+                # so carrying one through would record a guarantee
+                # nothing made. `task add` refuses the combination up
+                # front; this is the belt for rows written before it did.
+                policy=(task["policy"]
+                        if (_provider_has_tools(task.get("provider"))
+                            and task["policy"] != _POLICY_NONE)
+                        else None),
                 model=task["model"],
                 max_runtime_sec=task["max_runtime_sec"],
                 title=f"task:{task['name']}",
+                provider=task.get("provider"),
             )
             if result["status"] != "completed":
                 failed += 1
@@ -1627,6 +1883,21 @@ def register_agent_commands(subparsers, cli):
     doctor_parser.add_argument('--provider', default='fake', help='Provider name (default: fake)')
     cli.commands['ai.agent.doctor'] = cmd.doctor
 
+    # providers — what --provider can be
+    providers_parser = agent_sub.add_parser(
+        'providers', help='List agent providers and whether they have tools')
+    cli.commands['ai.agent.providers'] = cmd.providers
+
+    # models — OpenRouter catalogue, for picking a --model
+    models_parser = agent_sub.add_parser(
+        'models', help='List OpenRouter models available to --provider openrouter')
+    models_parser.add_argument('--search', help=(
+        'Substring filter on the model id or name, e.g. deepseek, gemini'))
+    models_parser.add_argument('--limit', type=int, help=(
+        'Show only the first N matches (the count of all matches is still '
+        'reported)'))
+    cli.commands['ai.agent.models'] = cmd.models
+
     # sessions
     sessions_parser = agent_sub.add_parser('sessions', help='List agent sessions')
     sessions_parser.add_argument('--project', help='Filter by project slug')
@@ -1800,9 +2071,16 @@ def register_agent_commands(subparsers, cli):
                             help='Read the prompt from a file (- for stdin)')
     run_parser.add_argument('-p', '--project', help='Project slug for context')
     run_parser.add_argument(
-        '--policy', default='commit', choices=list(_GUARD_POLICIES),
+        '--policy', default=None, choices=list(_GUARD_POLICIES),
         help='What this run is allowed to do (default: commit — may edit '
-             'and commit, may not publish/deploy/push/rebuild)')
+             'and commit, may not publish/deploy/push/rebuild). Only '
+             'meaningful for claude_code providers; rejected for others, '
+             'which have no tools for a hook to guard.')
+    run_parser.add_argument(
+        '--provider', help=(
+            'Agent provider name (default: claude-code). Use `openrouter` '
+            'for a non-Claude model, with --model to pick one, e.g. '
+            '--provider openrouter --model deepseek/deepseek-chat'))
     run_parser.add_argument('--model', help='Model override')
     run_parser.add_argument('--session', type=int,
                             help='Continue an existing session id')
@@ -1836,9 +2114,14 @@ def register_agent_commands(subparsers, cli):
     task_add_p.add_argument('--prompt-file', help='Read the prompt from a file')
     task_add_p.add_argument('-p', '--project', help='Project slug for context')
     task_add_p.add_argument(
-        '--policy', default='commit', choices=list(_GUARD_POLICIES),
-        help='What the task may do (default: commit)')
+        '--policy', default=None, choices=list(_GUARD_POLICIES),
+        help='What the task may do (default: commit on a tool-capable '
+             'provider; refused on a tool-less one)')
     task_add_p.add_argument('--model', help='Model override')
+    task_add_p.add_argument('--provider', help=(
+        'Agent provider name (default: claude-code). A tool-less provider '
+        'such as `openrouter` can summarise, triage or review, but cannot '
+        'edit or commit — and --policy is refused on it'))
     task_add_p.add_argument(
         '--cadence', default='once',
         help='once | hourly | daily | weekly | <seconds>. Measured from '
@@ -1871,6 +2154,10 @@ def register_agent_commands(subparsers, cli):
     task_update_p.add_argument('--policy', choices=list(_GUARD_POLICIES),
                                help='What the task may do')
     task_update_p.add_argument('--model', help='Model override')
+    task_update_p.add_argument('--provider', help=(
+        'Move the task to another provider. Moving to a tool-less one '
+        'clears any policy on the row rather than leaving a guarantee '
+        'nothing enforces'))
     task_update_p.add_argument(
         '--cadence', help='once | hourly | daily | weekly | <seconds>')
     task_update_p.add_argument('--timeout', type=int,

@@ -173,6 +173,22 @@ def update_session_external_id(session_id, external_session_id):
     )
 
 
+def update_session_model(session_id, model):
+    """Record the model a session is actually running on.
+
+    `agent_sessions.model` is written at create time only when a caller
+    passes one, which nothing did — the column was all-NULL across 560
+    rows. It matters for a provider like `openrouter`, where "which model
+    is this session?" has 469 possible answers and the provider's default
+    can change under a config edit; without this, reopening a session
+    would silently move it to a different model.
+    """
+    execute(
+        "UPDATE agent_sessions SET model = ?, updated_at = ? WHERE id = ?",
+        (model, _now(), session_id),
+    )
+
+
 def update_session_title(session_id, title):
     """Update session title (e.g., auto-generated from first message)."""
     execute(
@@ -1862,21 +1878,26 @@ def retire_sessions(session_ids):
 # instead of a SQL syntax error three frames down.
 _TASK_UPDATABLE = frozenset({
     "name", "project_slug", "prompt", "policy", "model", "cadence_sec",
-    "enabled", "max_runtime_sec", "notify", "next_run_at",
+    "enabled", "max_runtime_sec", "notify", "next_run_at", "provider",
 })
 
 
 def create_task(name, prompt, project_slug=None, policy="commit", model=None,
                 cadence_sec=None, max_runtime_sec=3600, notify="error",
-                next_run_at=None, enabled=1):
-    """Insert an agent_tasks row. Returns the new id."""
+                next_run_at=None, enabled=1, provider=None):
+    """Insert an agent_tasks row. Returns the new id.
+
+    `provider` NULL means claude-code, matching `_execute_run`'s default,
+    so the rows that predate the column keep behaving identically.
+    """
     return _retry_on_lock(lambda: execute(
         """INSERT INTO agent_tasks
              (name, project_slug, prompt, policy, model, cadence_sec,
-              enabled, max_runtime_sec, notify, next_run_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+              enabled, max_runtime_sec, notify, next_run_at, provider)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (name, project_slug, prompt, policy, model, cadence_sec,
-         1 if enabled else 0, max_runtime_sec, notify, next_run_at),
+         1 if enabled else 0, max_runtime_sec, notify, next_run_at,
+         provider),
     ))
 
 

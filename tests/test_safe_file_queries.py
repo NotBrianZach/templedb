@@ -22,8 +22,14 @@ from conftest import test_project, db_connection, query_one, execute
 # ============================================================================
 
 @pytest.fixture
-def safe_queries():
-    """Provide SafeFileQueries instance"""
+def safe_queries(bootstrap_schema):
+    """Provide SafeFileQueries instance, against a schema that exists.
+
+    See the same fixture in test_safe_queries.py: the project lookup
+    every method starts with needs `projects`, so a test taking only
+    this fixture was passing on whatever another test had already
+    created in the shared DB.
+    """
     return SafeFileQueries()
 
 

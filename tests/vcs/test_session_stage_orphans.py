@@ -50,10 +50,24 @@ class _StageRunFixture(unittest.TestCase):
         os.close(fd)
         self._prev_templedb_path = os.environ.get('TEMPLEDB_PATH')
         os.environ['TEMPLEDB_PATH'] = self.db_path
-        for mod in list(sys.modules):
-            if (mod.startswith('db_utils') or mod.startswith('repositories')
-                    or mod.startswith('services') or mod == 'migrator'):
-                del sys.modules[mod]
+
+        # Re-point db_utils rather than evicting it. See the same change
+        # in test_sessions.py -- but note that THIS file was the one
+        # doing the damage there. Deleting `db_utils` from sys.modules
+        # makes the next import build a SECOND module object with its own
+        # DB_PATH and its own connection pool. test_sessions.py (which
+        # collects after this file) then set DB_PATH on the new object,
+        # while `sync.manager` -- already imported by tests/unit, and
+        # holding `from db_utils import get_connection` at module level
+        # -- kept calling the OLD one. That is why three staging tests
+        # failed with "no such table: projects" only when tests/unit and
+        # all of tests/vcs ran together.
+        import db_utils
+        self._db_utils = db_utils
+        self._prev_db_path = getattr(db_utils, 'DB_PATH', None)
+        db_utils.close_connection()
+        db_utils.DB_PATH = self.db_path
+
         conn = sqlite3.connect(self.db_path)
         conn.execute(self.CREATE_SESSIONS)
         if self.WITH_STAGE_RUNS:
@@ -68,6 +82,13 @@ class _StageRunFixture(unittest.TestCase):
             os.environ.pop('TEMPLEDB_PATH', None)
         else:
             os.environ['TEMPLEDB_PATH'] = self._prev_templedb_path
+        # Drop the handle opened against the temp file before unlinking
+        # it, and put DB_PATH back for whatever runs next.
+        db_utils = getattr(self, '_db_utils', None)
+        if db_utils is not None:
+            db_utils.close_connection()
+            if self._prev_db_path is not None:
+                db_utils.DB_PATH = self._prev_db_path
         if os.path.exists(self.db_path):
             os.unlink(self.db_path)
 

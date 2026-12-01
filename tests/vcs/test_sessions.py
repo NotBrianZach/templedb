@@ -26,11 +26,34 @@ class _VCSFixture(unittest.TestCase):
         cls._prev_templedb_path = os.environ.get('TEMPLEDB_PATH')
         os.environ['TEMPLEDB_PATH'] = cls.db_path
 
-        # Wipe any cached modules that captured the previous path
-        for mod in list(sys.modules.keys()):
-            if (mod.startswith('db_utils') or mod.startswith('repositories')
-                    or mod.startswith('services') or mod == 'migrator'):
-                del sys.modules[mod]
+        # Re-point db_utils instead of evicting modules that captured the
+        # previous path.
+        #
+        # The eviction list used to be db_utils/repositories/services/
+        # migrator, and it was unmaintainable by construction: it has to
+        # name every module that transitively holds a `from db_utils
+        # import ...` binding. It missed `sync.manager`, which does
+        # `from db_utils import get_connection` at module level — so when
+        # anything imported it first (tests/unit/services, say), the
+        # re-imported vcs_service called a SyncManager still bound to the
+        # old db_utils, with the old DB_PATH and its cached connection.
+        # `stage_files` goes through `SyncManager.get_checkout_path`,
+        # which is exactly why the three staging tests failed with
+        # "no such table: projects" in a full run while passing alone.
+        #
+        # Re-pointing is immune to that: `get_connection()` reads the
+        # module global DB_PATH when it opens a connection (db_utils.py
+        # :278), not at import, so a stale `from db_utils import
+        # get_connection` holds the same function object and still sees
+        # the new path. close_connection() drops the cached handle so the
+        # next call actually reopens. This is what tests/conftest.py's
+        # `_du()` and the agent suite's fixture already do, and for the
+        # same reason.
+        import db_utils
+        cls._db_utils = db_utils
+        cls._prev_db_path = getattr(db_utils, 'DB_PATH', None)
+        db_utils.close_connection()
+        db_utils.DB_PATH = cls.db_path
 
         # schema.sql (regenerated 2026-08-22) is the canonical superset
         # and includes migration 082's effects. Apply it directly and
@@ -85,6 +108,14 @@ class _VCSFixture(unittest.TestCase):
             os.environ.pop('TEMPLEDB_PATH', None)
         else:
             os.environ['TEMPLEDB_PATH'] = cls._prev_templedb_path
+        # Put DB_PATH back too, and drop the handle opened against the
+        # temp file: the next test in the session gets a connection to
+        # its own DB rather than to one this class is about to unlink.
+        db_utils = getattr(cls, '_db_utils', None)
+        if db_utils is not None:
+            db_utils.close_connection()
+            if cls._prev_db_path is not None:
+                db_utils.DB_PATH = cls._prev_db_path
         os.environ.pop('TEMPLEDB_SESSION_ID', None)
         os.environ.pop('TEMPLEDB_AUTHOR', None)
         if os.path.exists(cls.db_path):

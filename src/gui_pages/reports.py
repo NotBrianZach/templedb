@@ -294,6 +294,14 @@ _STYLES = """
 
 
 def _filter_bar(counts, active):
+    # Nothing to filter between: with one project the bar is "all (46)"
+    # next to "templedb (46)", two chips that lead to the same list. The
+    # per-report project badge already hides itself on the same
+    # condition (`show_badge` in `reports_list`); the bar lost that in
+    # the 143 cutover, which is why `test_filter_bar_hidden_when_only_
+    # one_project_has_reports` has been red since.
+    if len(counts) <= 1:
+        return ""
     total = sum(n for _slug, n in counts)
     chips = [
         f'<a class="proj-chip{"" if active else " active"}" href="/reports">'

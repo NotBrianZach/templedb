@@ -71,7 +71,11 @@ def _init_test_db():
         )
     """)
 
-    # Agent migrations, in order.
+    # Agent migrations, in order. An explicit list rather than a glob,
+    # so an unrelated migration cannot drag its own dependencies into
+    # this DB -- but it does mean a new agent migration has to be added
+    # here or the tables it creates simply will not exist, which reads
+    # as "no such table" rather than as a missing migration.
     mig_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'migrations')
     for fname in ('073_add_temple_agent.sql',
                   '076_agent_work_log.sql',
@@ -79,7 +83,10 @@ def _init_test_db():
                   '084_agent_sections.sql',
                   '085_agent_user_edits.sql',
                   '094_tool_calls.sql',
-                  '106_agent_notifications.sql'):
+                  '106_agent_notifications.sql',
+                  '144_agent_tasks.sql',
+                  '145_openrouter_provider.sql',
+                  '146_agent_tasks_provider.sql'):
         p = os.path.join(mig_dir, fname)
         if os.path.exists(p):
             with open(p) as f:

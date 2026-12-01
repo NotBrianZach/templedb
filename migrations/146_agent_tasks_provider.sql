@@ -1,0 +1,30 @@
+-- agent_tasks.provider: let an unattended task name its provider.
+--
+-- `agent_tasks` already had `model`, which was half an answer: a model
+-- id means nothing without the provider that resolves it, and `tick`
+-- called `_execute_run` with no provider at all, so every autonomous
+-- task was hardwired to claude-code. "I can pick a model anywhere I
+-- could use Claude Code" was false for the whole unattended surface --
+-- which is most of the runs this system does.
+--
+-- NULL means claude-code, matching `_execute_run`'s own default. That
+-- keeps all 9 existing task rows behaving exactly as before rather than
+-- needing a backfill, and keeps the column honest: it records a
+-- deliberate choice, not a default someone has to read past.
+--
+-- Nullable and additive on purpose. The deployed binary INSERTs into
+-- `agent_tasks` by named column, so a new nullable column cannot break
+-- it before a rebuild -- unlike narrowing one, which has (see
+-- `project_sqlite_fk_to_dropped_table_breaks_dml`).
+--
+-- ── What this does NOT make true ─────────────────────────────────────
+--
+-- A tool-less provider cannot do a task that needs tools. The existing
+-- rows (janitor, nightly-doctor, the bza authoring tasks) all read,
+-- edit and commit, so pointing them at `openrouter` would produce a
+-- run that talks about the work instead of doing it. `ai agent task
+-- add --provider` therefore refuses a provider/policy combination that
+-- cannot hold, and the useful target here is a NEW kind of task:
+-- summarise, triage, review a paste, second-opinion a decision.
+
+ALTER TABLE agent_tasks ADD COLUMN provider TEXT;
