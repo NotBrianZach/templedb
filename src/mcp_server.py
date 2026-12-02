@@ -153,6 +153,8 @@ class MCPServer:
             "templedb_agent_question_add":      self.tool_agent_question_add,
             "templedb_agent_question_answered": self.tool_agent_question_answered,
             "templedb_agent_section_write":     self.tool_agent_section_write,
+            # Attaches to the current exchange rather than a section.
+            "templedb_agent_suggest_next_prompts": self.tool_agent_suggest_next_prompts,
             # Read-only cross-session search over agent-owned state.
             "templedb_agent_search_sections":   self.tool_agent_search_sections,
         }
@@ -746,6 +748,34 @@ class MCPServer:
                         "mode":    {"type": "string", "enum": ["append", "replace"], "default": "append"}
                     },
                     "required": ["section", "text"]
+                }
+            },
+            {
+                "name": "templedb_agent_suggest_next_prompts",
+                "description":
+                    "Offer 2-4 short suggested follow-up prompts for the user, "
+                    "rendered as a clickable 'Try next' block at the end of the "
+                    "current exchange in the Emacs agent buffer. Each suggestion "
+                    "becomes a button that fills * Next Prompt on click. Call this "
+                    "ONCE near the end of every assistant turn, after you've "
+                    "finished your main reply — the suggestions should be concrete "
+                    "next steps the user is likely to want (e.g. 'run the tests', "
+                    "'commit and publish', 'show me the diff', 'look at the failing "
+                    "case'). Keep each suggestion short (<= 60 chars); it will "
+                    "replace the user's prompt when clicked. Do NOT offer "
+                    "suggestions that duplicate the user's last message.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "suggestions": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "description": "2-4 short next-prompt strings"
+                        }
+                    },
+                    "required": ["suggestions"]
                 }
             },
             {
@@ -1725,6 +1755,42 @@ class MCPServer:
             {"section": section_name, "id": entry_id, "text": text, "mode": mode})
         return {"content": [{"type": "text",
             "text": f"wrote to '{section_name}' ({mode})"}]}
+
+    def tool_agent_suggest_next_prompts(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach suggested follow-up prompts to the current exchange.
+
+        Unlike the section tools above this persists nothing: suggestions
+        belong to one exchange, and a stale "Try next" block restored on
+        session reopen would point at work already done. So it emits the
+        event only — `agent.exchange.suggestions.write`, which Emacs
+        attaches to the current exchange plist as :suggestions.
+
+        Lived only in the dead templedb_launcher.py until now, so the
+        prompt in agent/providers/claude_code.py told Claude to call a
+        tool the server never advertised. Same failure as the ask/message
+        bridge above; same fix.
+        """
+        sid = self._agent_session_id("templedb_agent_suggest_next_prompts")
+        if isinstance(sid, dict): return sid
+        suggestions = args.get("suggestions") or []
+        # Normalize: keep strings only, strip, drop empties, cap to 4.
+        cleaned = []
+        for s in suggestions:
+            if isinstance(s, str):
+                t = s.strip()
+                if t:
+                    cleaned.append(t)
+        cleaned = cleaned[:4]
+        if not cleaned:
+            return {"content": [{"type": "text",
+                "text": "suggestions must be a non-empty list of strings"}],
+                "isError": True}
+        from agent import store as _store
+        _store.create_pending_event(
+            sid, "agent.exchange.suggestions.write", {"suggestions": cleaned},
+            f"{len(cleaned)} suggestion(s) offered")
+        return {"content": [{"type": "text",
+            "text": f"offered {len(cleaned)} suggestion(s)"}]}
 
     def tool_agent_search_sections(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Cross-session read-only search over agent-owned sections.
