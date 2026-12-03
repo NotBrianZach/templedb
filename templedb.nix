@@ -1,6 +1,23 @@
 # TempleDB Nix Package
 # Self-contained package definition for TempleDB
 # Can be used in NixOS configurations or imported as a flake
+#
+# WARNING: nothing builds this file. `flake.nix` defines its own
+# `mkPackage` with its own `python.withPackages` list, and the only
+# references to templedb.nix anywhere are docs plus version-parsing in
+# src/migrator.py and src/cli/_version.py. So the propagatedBuildInputs
+# below are NOT the runtime environment and adding one here has no
+# effect on any build.
+#
+# That is not hypothetical: `dulwich` was added to the list below and
+# `admin gitserver start` went on failing with ModuleNotFoundError
+# through every rebuild, because the dependency never reached the
+# installed interpreter. Checked 2026-12-03, aiohttp, watchdog,
+# websockets and textual are still declared here, still absent from the
+# real env, and imported by nothing -- which is the only reason their
+# absence has never been noticed.
+#
+# Add runtime dependencies to flake.nix's pythonEnv instead.
 
 { pkgs ? import <nixpkgs> {}, lib ? pkgs.lib }:
 

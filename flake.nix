@@ -14,6 +14,13 @@
       mkPackage = pkgs:
         let
           python = pkgs.python3;
+          # THIS list is the runtime environment. templedb.nix also carries
+          # a propagatedBuildInputs list and nothing imports that file --
+          # only docs and version-parsing reference it -- so a dependency
+          # added there is silently inert. `dulwich` sat in templedb.nix
+          # from 2026-10 onward while `admin gitserver start` died with
+          # ModuleNotFoundError on every build, including a fresh one. If
+          # you are adding a dependency, add it here.
           pythonEnv = python.withPackages (ps: with ps; [
             pyyaml
             rich
@@ -25,6 +32,20 @@
             tree-sitter
             tree-sitter-python
             tree-sitter-javascript
+
+            # Pure-python git, for src/git_server/ (the `admin gitserver`
+            # commands). Note this is templedb's OWN git server and is not
+            # what serves git://localhost:9419 -- that is NixOS's
+            # git-daemon.service, which is why the flake inputs kept
+            # resolving while this was broken.
+            dulwich
+
+            # Community detection over the entity graph, imported lazily
+            # together in services/community_detection_service.py. All
+            # three or none: that module imports them as a group.
+            networkx
+            igraph
+            leidenalg
           ]);
 
           # cr-sqlite extension, loaded at runtime for CRDT sync.
