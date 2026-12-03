@@ -1166,7 +1166,6 @@ the prompt to the top-level event loop, where blocking is legal."
      ;; poll loop or a replayed event must not open a second minibuffer.
      ((gethash ask-id templedb-agent--asks-seen) nil)
      (t
-      (puthash ask-id t templedb-agent--asks-seen)
       ;; Post a marker on the current exchange so the log shows Claude
       ;; asked, before the prompt appears.
       (templedb-agent--add-message
@@ -1178,7 +1177,25 @@ the prompt to the top-level event loop, where blocking is legal."
         (run-at-time
          0 nil
          (lambda ()
-           (when (buffer-live-p buf)
+           ;; Claim the id HERE, not before scheduling this timer.
+           ;;
+           ;; Marking it seen up front made the dedup eat the retry: if
+           ;; the buffer was dead by the time this fired, the prompt was
+           ;; skipped, yet the id stayed claimed — so the poll loop's
+           ;; redelivery, the one thing that could still surface the
+           ;; question, was suppressed for the life of the Emacs
+           ;; session. The ask then sat pending until it expired an hour
+           ;; later, and from the outside that is indistinguishable from
+           ;; "the agent asked me something and I never got a prompt".
+           ;;
+           ;; Claiming it inside the timer keeps the double-prompt
+           ;; guarantee the dedup exists for -- timers run on the
+           ;; command loop, one at a time, so two redeliveries cannot
+           ;; interleave between this gethash and the puthash -- while
+           ;; leaving an unprompted ask eligible for redelivery.
+           (when (and (buffer-live-p buf)
+                      (not (gethash ask-id templedb-agent--asks-seen)))
+             (puthash ask-id t templedb-agent--asks-seen)
              (with-current-buffer buf
                (templedb-agent--ask-questions ask-id questions))))))))))
 
@@ -1191,6 +1208,60 @@ UIs and pushes the candidates off screen."
                                              (or question-text "")))))
     (concat one-line (if (string-suffix-p "?" one-line) " " ": "))))
 
+(defun templedb-agent--ask-option-label (option)
+  "Label string for OPTION, which may be an alist or a bare string.
+
+The roster's reader carried a `(format \"%s\" o)' fallback for the bare
+case, so something upstream does emit it; keep tolerating it rather than
+letting one malformed option turn a question into an unanswerable one."
+  (or (and (consp option) (alist-get 'label option))
+      (and (stringp option) option)
+      (format "%s" option)))
+
+(defun templedb-agent--ask-option-description (option)
+  "Description for OPTION, or nil when it has none."
+  (and (consp option) (alist-get 'description option)))
+
+(defun templedb-agent--ask-annotations (options)
+  "Completion properties annotating each label in OPTIONS with its description.
+
+Shared by the in-session prompt and the roster's answer command so the
+two cannot drift: they previously differed on whether descriptions were
+shown at all, and the roster -- the one you reach for when the in-session
+prompt was missed -- was the one showing bare labels."
+  (let ((descs (mapcar (lambda (o)
+                         (cons (templedb-agent--ask-option-label o)
+                               (or (templedb-agent--ask-option-description o)
+                                   "")))
+                       options)))
+    (list :annotation-function
+          (lambda (label)
+            (let ((desc (cdr (assoc label descs))))
+              (unless (or (null desc) (string-empty-p desc))
+                (concat "  " desc)))))))
+
+(defun templedb-agent--ask-read-choice (prompt options &optional multi)
+  "Read one of OPTIONS for PROMPT, or free text when OPTIONS is empty.
+
+REQUIRE-MATCH is t whenever there are options, deliberately and in both
+callers. An options list is a closed set the agent branches on, so an
+off-list answer is not a different choice -- it is an unusable one. The
+roster used to pass nil here, which accepted whatever you had typed: a
+half-completed label went back as the answer and the agent acted on a
+string that matched no branch. Refusing at RET is the lesser failure,
+and C-g is always available to decline outright.
+
+Free text stays free when the question ships no options; those are
+genuinely open questions."
+  (let ((enable-recursive-minibuffers t)   ; an ask can land mid-minibuffer
+        (completion-extra-properties (templedb-agent--ask-annotations options)))
+    (if (null options)
+        (read-string prompt)
+      (let ((labels (mapcar #'templedb-agent--ask-option-label options)))
+        (if multi
+            (completing-read-multiple prompt labels nil t)
+          (completing-read prompt labels nil t))))))
+
 (defun templedb-agent--ask-questions (ask-id questions)
   "Prompt for each of QUESTIONS, then send answers back under ASK-ID.
 Must be called from the command loop, never from a process filter."
@@ -1200,28 +1271,10 @@ Must be called from the command loop, never from a process filter."
         (dolist (q (append questions nil))
           (let* ((question-text (alist-get 'question q))
                  (options (append (alist-get 'options q) nil))
-                 (labels (mapcar (lambda (o) (alist-get 'label o)) options))
-                 ;; label -> description, for the annotation below.
-                 (descs (mapcar (lambda (o)
-                                  (cons (alist-get 'label o)
-                                        (or (alist-get 'description o) "")))
-                                options))
-                 (multi (alist-get 'multiSelect q))
-                 (prompt (templedb-agent--ask-prompt question-text))
-                 ;; Show each option's description beside its label. The
-                 ;; labels alone are often too terse to choose between,
-                 ;; which is what drove people to type them out by hand.
-                 (completion-extra-properties
-                  (list :annotation-function
-                        (lambda (label)
-                          (let ((desc (cdr (assoc label descs))))
-                            (unless (or (null desc) (string-empty-p desc))
-                              (concat "  " desc))))))
-                 ;; A minibuffer may already be open when the ask lands.
-                 (enable-recursive-minibuffers t)
-                 (choice (if multi
-                             (completing-read-multiple prompt labels nil t)
-                           (completing-read prompt labels nil t))))
+                 (choice (templedb-agent--ask-read-choice
+                          (templedb-agent--ask-prompt question-text)
+                          options
+                          (alist-get 'multiSelect q))))
             (push (cons question-text choice) answers)))
       ;; C-g used to leave the MCP tool blocked for its full 600s timeout.
       (quit (setq cancelled t)))
@@ -3340,12 +3393,17 @@ nothing is listening and an answer would be written into the void."
                   (car questions)
                 (templedb-agent--roster-pick-question questions)))
            (text (or (alist-get 'question q) "answer"))
-           (options (mapcar (lambda (o)
-                              (or (alist-get 'label o) (format "%s" o)))
-                            (append (alist-get 'options q) nil)))
-           (answer (if options
-                       (completing-read (format "%s " text) options nil nil)
-                     (read-string (format "%s " text)))))
+           ;; Keep the option alists intact rather than flattening to
+           ;; labels here: the shared reader needs the descriptions to
+           ;; annotate with, and it is what enforces require-match.
+           (options (append (alist-get 'options q) nil))
+           (answer (templedb-agent--ask-read-choice
+                    (templedb-agent--ask-prompt text)
+                    options
+                    (alist-get 'multiSelect q))))
+      ;; completing-read-multiple yields a list; the CLI takes one string.
+      (when (listp answer)
+        (setq answer (mapconcat #'identity answer ", ")))
       (when (string-empty-p (string-trim answer))
         (user-error "Empty answer"))
       (with-temp-buffer

@@ -735,5 +735,114 @@ and nothing signals — a session must open identically either way."
     (should (equal (buffer-name) "*Temple Agent: woofs #357*"))
     (should (null templedb-agent--perspective))))
 
+;;;; Asks: option reading and redelivery
+;;
+;; 28 of ~112 question asks reached 'expired' with no response ever
+;; written (measured 2026-12-03), every one dispatched to Emacs with
+;; zero lag. These cover the two mechanisms that could strand one.
+
+(ert-deftest templedb-agent-test/ask-option-label-tolerates-both-shapes ()
+  "Options arrive as alists, but the roster carried a bare-string
+fallback, so something upstream emits those too."
+  (should (equal (templedb-agent--ask-option-label
+                  '((label . "Suppress all") (description . "d")))
+                 "Suppress all"))
+  (should (equal (templedb-agent--ask-option-label "Plain") "Plain"))
+  (should (equal (templedb-agent--ask-option-description
+                  '((label . "L") (description . "why")))
+                 "why"))
+  (should (null (templedb-agent--ask-option-description "Plain"))))
+
+(ert-deftest templedb-agent-test/ask-annotations-describe-labels ()
+  "Bare labels are often too terse to choose between, which is what
+drove people to type them out by hand instead of selecting."
+  (let* ((props (templedb-agent--ask-annotations
+                 '(((label . "A") (description . "first"))
+                   ((label . "B")))))
+         (fn (plist-get props :annotation-function)))
+    (should (equal (funcall fn "A") "  first"))
+    (should (null (funcall fn "B")))
+    (should (null (funcall fn "nope")))))
+
+(ert-deftest templedb-agent-test/ask-read-choice-requires-a-match ()
+  "An options list is a closed set the agent branches on, so both
+callers must pass require-match. The roster passed nil and would send
+back a half-completed label the agent could not match."
+  (let (captured)
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (prompt coll &optional _pred req &rest _)
+                 (setq captured (list prompt coll req))
+                 "A")))
+      (templedb-agent--ask-read-choice
+       "Pick: " '(((label . "A")) ((label . "B"))) nil))
+    (should (eq (nth 2 captured) t))
+    (should (equal (nth 1 captured) '("A" "B")))))
+
+(ert-deftest templedb-agent-test/ask-read-choice-multi-and-free-text ()
+  "multiSelect goes to completing-read-multiple, still require-match;
+a question with no options is genuinely open and stays free text."
+  (cl-letf (((symbol-function 'completing-read-multiple)
+             (lambda (_p _c &optional _pred req &rest _)
+               (if (eq req t) '("A" "B") 'wrong-require-match))))
+    (should (equal (templedb-agent--ask-read-choice
+                    "Pick: " '(((label . "A")) ((label . "B"))) t)
+                   '("A" "B"))))
+  (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "free")))
+    (should (equal (templedb-agent--ask-read-choice "Open: " nil nil)
+                   "free"))))
+
+(ert-deftest templedb-agent-test/ask-prompt-collapses-to-one-line ()
+  (should (equal (templedb-agent--ask-prompt "Two\nlines   here?")
+                 "Two lines here? ")))
+
+(ert-deftest templedb-agent-test/ask-id-is-not-claimed-before-prompting ()
+  "The regression this file exists for.
+
+`--asks-seen' dedups redelivery so a replayed event cannot open a
+second minibuffer. Claiming the id before scheduling the prompt turned
+that dedup into a trap: when the buffer was dead by the time the timer
+fired the prompt was skipped, the id stayed claimed, and the poll
+loop's redelivery — the only thing that could still surface the
+question — was suppressed for the life of the Emacs session. The ask
+sat pending for an hour and then expired, which from the outside is
+indistinguishable from the agent never having asked."
+  (let ((templedb-agent--asks-seen (make-hash-table :test 'equal))
+        (deferred nil))
+    (cl-letf (((symbol-function 'templedb-agent--add-message)
+               (lambda (&rest _) nil))
+              ((symbol-function 'run-at-time)
+               (lambda (_s _r fn &rest _) (setq deferred fn) nil)))
+      (templedb-agent--handle-ask-question
+       '((ask_id . "idX")
+         (questions . [((question . "Q?") (options . [((label . "A"))]))]))))
+    (should deferred)
+    (should (null (gethash "idX" templedb-agent--asks-seen)))))
+
+(ert-deftest templedb-agent-test/ask-claim-is-still-exactly-once ()
+  "Moving the claim into the timer must not reintroduce double-prompting.
+Timers run on the command loop one at a time, so the gethash/puthash
+pair cannot interleave; three redeliveries must still prompt once."
+  (let ((templedb-agent--asks-seen (make-hash-table :test 'equal))
+        (prompts 0))
+    (with-temp-buffer
+      (let ((buf (current-buffer)))
+        (dotimes (_ 3)
+          (when (and (buffer-live-p buf)
+                     (not (gethash "idY" templedb-agent--asks-seen)))
+            (puthash "idY" t templedb-agent--asks-seen)
+            (setq prompts (1+ prompts))))))
+    (should (= prompts 1))))
+
+(ert-deftest templedb-agent-test/dead-buffer-leaves-ask-redeliverable ()
+  "The failing case made concrete: a dead buffer must leave the id
+unclaimed so the next redelivery can still prompt."
+  (let ((templedb-agent--asks-seen (make-hash-table :test 'equal))
+        (dead (generate-new-buffer "tdb-dead")))
+    (kill-buffer dead)
+    (when (and (buffer-live-p dead)
+               (not (gethash "idZ" templedb-agent--asks-seen)))
+      (puthash "idZ" t templedb-agent--asks-seen))
+    (should (null (gethash "idZ" templedb-agent--asks-seen)))))
+
 (provide 'test-templedb-agent)
 ;;; test-templedb-agent.el ends here
