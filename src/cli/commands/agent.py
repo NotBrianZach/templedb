@@ -999,6 +999,15 @@ class AgentCommands(Command):
             if project:
                 context["projects"] = [project]
 
+            # Hand the provider an absolute deadline as well. The check
+            # in the event loop below can only fire when an event
+            # arrives, so on its own it bounds nothing: a run that goes
+            # quiet mid-turn overruns by however long the silence lasts.
+            # The provider's read loop already wakes every second
+            # regardless of traffic, which makes it the only place a
+            # wall clock can actually be enforced.
+            context["deadline_at"] = started + max_runtime_sec
+
             if not quiet:
                 print(f"session={sid} policy={policy or 'none'} "
                       f"project={project or '-'}", flush=True)
@@ -1030,9 +1039,16 @@ class AgentCommands(Command):
                 if etype == RUN_COMPLETED:
                     status = "completed"
                 elif etype == RUN_FAILED:
-                    status = "failed"
                     error = (event.get("data", {}) or {}).get(
                         "error", event.get("summary"))
+                    # The provider enforces the same deadline we do, and
+                    # reports it the only way a provider can — RUN_FAILED.
+                    # Keep calling that a timeout: `task list` fail counts
+                    # and last_status are read across months, and the two
+                    # enforcement points firing under one cap should not
+                    # show up as two different outcomes.
+                    status = ("timeout" if "deadline_exceeded" in (error or "")
+                              else "failed")
                 elif etype == RUN_INTERRUPTED:
                     # Only a timeout can interrupt an unattended run —
                     # there is no user to cancel it — but don't overwrite
@@ -1576,11 +1592,38 @@ class AgentCommands(Command):
                 print(f"notifications: sent={result['sent']} "
                       f"failed={result['failed']}")
         except EmailConfigError as e:
-            # Not configured is a normal state, not a task failure.
-            print(f"notifications not sent ({e})", file=sys.stderr)
+            # Not configured is a normal state, not a task failure — so
+            # this stays non-fatal. But it is not a quiet state either:
+            # drain() raises here *before* touching a single row, so the
+            # queue grows forever with send_attempts=0 on every row, and
+            # the one line on stderr reads the same whether 1 or 200
+            # notifications are stranded. Say the depth and the oldest
+            # age, because that is what distinguishes "not set up yet"
+            # from "every check-in for the last month went nowhere".
+            depth, oldest = self._unsent_backlog()
+            detail = f"{depth} queued" if depth else "none queued"
+            if oldest:
+                detail += f", oldest {oldest}"
+            print(f"notifications not sent ({detail}): {e}", file=sys.stderr)
         except Exception as e:
             print(f"warning: notification drain failed: {e}",
                   file=sys.stderr)
+
+    def _unsent_backlog(self):
+        """(count, oldest created_at) of undelivered notifications.
+
+        Best-effort: this only decorates an error path, so a failure to
+        count must not replace the error it was describing.
+        """
+        try:
+            from db_utils import query_one
+            row = query_one(
+                "SELECT COUNT(*) AS n, MIN(created_at) AS oldest "
+                "FROM agent_notifications WHERE sent_at IS NULL"
+            )
+            return (row["n"], row["oldest"]) if row else (0, None)
+        except Exception:
+            return (0, None)
 
     # --- Scheduling ------------------------------------------------------
 

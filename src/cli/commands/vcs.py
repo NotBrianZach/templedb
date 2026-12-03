@@ -1639,6 +1639,16 @@ class VCSCommands(Command):
         if hasattr(args, 'staged') and args.staged:
             return self._diff_staged(project, args)
 
+        # --session scopes the staged view and nothing else. Saying so
+        # beats silently ignoring it: the flag reads like it would filter
+        # a commit-range diff too, and a quiet no-op there would have you
+        # believing you reviewed one session's work.
+        if getattr(args, 'session', None):
+            logger.error("--session only applies with --staged")
+            logger.info(f"Use: templedb vcs diff {args.project} --staged "
+                        f"--session {args.session}")
+            return 1
+
         # No file named: diff the whole working set, like `git diff`.
         # `file` is nargs='?', so omitting it used to pass None straight
         # into fuzzy_match_file and die with "'NoneType' object has no
@@ -2023,32 +2033,74 @@ class VCSCommands(Command):
             logger.error("No active branch found")
             return 1
 
-        # Get all staged files
-        staged_files = self.vcs_repo.query_all("""
+        # Scope to one session when asked. Strict resolution, never
+        # creating: this is a read, and a typo that opened a junk session
+        # would then report "No staged changes" about a session that has
+        # existed for a millisecond — the same invariant `vcs status`
+        # holds by passing allow_create=False.
+        session_filter = getattr(args, 'session', None)
+        session_id = (self._resolve_session_strict(session_filter)
+                      if session_filter else None)
+
+        # Staging is session-scoped, so an unfiltered staged diff is a
+        # blend of every session's work and only `commit` ever separates
+        # them again. Carry the owner through so each hunk can say whose
+        # it is — reviewing a blend as if it were one change set is how
+        # another session's half-finished edit ends up in your commit.
+        params = [project['id'], branch['id']]
+        clause = ""
+        if session_id is not None:
+            clause = "AND ws.staged_by_session_id = ?"
+            params.append(session_id)
+
+        staged_files = self.vcs_repo.query_all(f"""
             SELECT
                 ws.file_id,
                 ws.state,
                 ws.content_hash as staged_hash,
+                ws.staged_by_session_id,
                 pf.file_path,
-                fc.content_hash as current_hash
+                fc.content_hash as current_hash,
+                s.name as session_name
             FROM vcs_working_state ws
             JOIN project_files pf ON ws.file_id = pf.id
             LEFT JOIN file_contents fc ON fc.file_id = ws.file_id AND fc.is_current = 1
+            LEFT JOIN vcs_sessions s ON s.id = ws.staged_by_session_id
             WHERE ws.project_id = ? AND ws.branch_id = ?
               AND ws.staged_by_session_id IS NOT NULL
+              {clause}
             ORDER BY pf.file_path
-        """, (project['id'], branch['id']))
+        """, tuple(params))
 
         if not staged_files:
-            print("No staged changes")
+            if session_id is not None:
+                print(f"No staged changes for session {session_filter} "
+                      f"(id {session_id})")
+                print("  Other sessions may still have work staged here; "
+                      "see 'templedb vcs diff <slug> --staged'.")
+            else:
+                print("No staged changes")
             return 0
 
-        print(f"Staged changes for {project['slug']}:\n")
+        if session_id is not None:
+            print(f"Staged changes for {project['slug']} "
+                  f"(session {session_filter}, id {session_id}):\n")
+        else:
+            owners = {f['staged_by_session_id'] for f in staged_files}
+            print(f"Staged changes for {project['slug']}:\n")
+            if len(owners) > 1:
+                print(f"  {len(staged_files)} files staged across "
+                      f"{len(owners)} sessions. Only the current session's "
+                      f"files would be committed — pass --session to scope "
+                      f"this to one.\n")
 
         for file in staged_files:
+            owner = file['session_name'] or file['staged_by_session_id']
             print(f"{'='*70}")
             print(f"File: {file['file_path']}")
             print(f"State: {file['state']}")
+            if session_id is None:
+                print(f"Staged by: {owner}")
             print(f"{'='*70}\n")
 
             if file['state'] == 'added':
@@ -2076,7 +2128,24 @@ class VCSCommands(Command):
                 # place a committed file's bytes live.
                 old_content = self._get_last_committed_content(
                     file['file_id'], branch['id']) or ""
-                new_content, _ = self._get_content_by_hash(file['current_hash'])
+                # New side is what the session STAGED
+                # (vcs_working_state.content_hash), not what
+                # file_contents currently holds. Those diverge whenever
+                # anything rewrites the file after staging — a later
+                # `file set`, a materialise, another session's edit —
+                # and then rendering current content under a "(staged)"
+                # label makes this command assert something false about
+                # the row it is describing.
+                #
+                # Session 1635 on 2026-12-01 is the worked example:
+                # staged b3503f833cf9 (246,455 bytes, 14:11), current
+                # 7696318fe123 (254,768 bytes, 18:16) and byte-identical
+                # to HEAD. Reading current content printed "No
+                # differences" about a staged snapshot ~8KB off HEAD.
+                # The 'added' branch above already prefers staged_hash;
+                # this branch not doing so was the inconsistency.
+                new_content, _ = self._get_content_by_hash(
+                    file['staged_hash'] or file['current_hash'])
 
                 if new_content:
                     self._display_diff(
@@ -3456,6 +3525,12 @@ def register(cli):
     diff_parser.add_argument('commit1', nargs='?', help='First commit hash (optional)')
     diff_parser.add_argument('commit2', nargs='?', help='Second commit hash (optional)')
     diff_parser.add_argument('--staged', action='store_true', help='Show diff of staged changes')
+    diff_parser.add_argument('--session', metavar='ID|NAME',
+                             help='With --staged, only show work staged by this '
+                                  'session (id or live name). Resolved strictly: '
+                                  'a name that matches no live session errors '
+                                  'rather than opening one. Default is every '
+                                  "session's staged work, labelled by owner.")
     diff_parser.add_argument('--side-by-side', '-s', action='store_true', help='Side-by-side diff')
     diff_parser.add_argument('--no-color', action='store_true', help='Disable color output')
     cli.commands['vcs.diff'] = cmd.diff

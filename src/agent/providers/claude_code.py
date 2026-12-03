@@ -397,11 +397,38 @@ class ClaudeCodeProvider(BaseProvider):
             stdout = self._process.stdout
             drain = False
             last_stdout_at = time.time()
+            deadline_at = (context or {}).get("deadline_at")
             while True:
                 if self._cancelled:
                     self._kill_process()
                     yield make_event(RUN_INTERRUPTED, summary="Cancelled by user")
                     return
+
+                # Hard wall clock, checked every poll regardless of
+                # traffic. The two guards either side of this one are
+                # both event-shaped and so neither bounds a run: the
+                # caller's max_runtime_sec check only runs when an event
+                # arrives, and the idle kill below additionally requires
+                # an open tool_use. A run that falls silent with no tool
+                # open — a long model turn, a provider retrying, a
+                # stalled stream — satisfies neither, and overruns by
+                # however long the quiet lasts. One task was killed at
+                # 6237s against a 3600s cap that way.
+                if deadline_at and time.time() > deadline_at:
+                    over = int(time.time() - deadline_at)
+                    logger.warning(
+                        "Deadline exceeded by %ds (idle %.0fs, %d open tool_use) — killing",
+                        over, time.time() - last_stdout_at,
+                        len(self._active_tools),
+                    )
+                    self._kill_process()
+                    terminal_emitted = True
+                    yield make_event(
+                        RUN_FAILED,
+                        summary=f"Wall-clock deadline exceeded by {over}s",
+                        error=f"deadline_exceeded; over_by={over}s",
+                    )
+                    break
 
                 ready, _, _ = select.select([stdout], [], [], 1.0)
                 if ready:
