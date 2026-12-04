@@ -6957,19 +6957,46 @@ WantedBy=timers.target
 
         Not enforcing exact equality: entities are lazily upserted
         via ingest, so a source-row landing between ingest runs
-        will legitimately show a delta. We tolerate ±5 rows before
-        flagging. Bigger deltas are actionable drift."""
+        will legitimately show a delta.
+
+        **The ±5 tolerance is not enough on a busy table.** ToolCall
+        rows land continuously while `ingest agent` runs hourly, so the
+        under-projection delta is however many tool calls happened since
+        the last run -- 83 of them when this was measured on 2026-12-04,
+        which is sixteen times the tolerance and still pure lag. The
+        same cutoff the per-row checks use
+        (`_check_tool_calls_have_entities` and siblings) answers it
+        exactly: recount the source restricted to rows the last
+        successful ingest could have seen, and only flag what is left.
+        A kind with no cutoff entry keeps the plain ±5 comparison.
+
+        The tolerance still earns its keep for the over-projection
+        direction, where a cutoff is meaningless -- entities outliving
+        their source rows is drift at any size."""
         from db_utils import query_one
+        # (kind, source count, (adapter, same count up to a cutoff)).
+        # The third slot is None where the kind does not churn between
+        # runs, or where which adapter projects it is not one answer.
         pairs = [
-            ('Commit', "SELECT COUNT(*) FROM vcs_commits", None),
+            ('Commit', "SELECT COUNT(*) FROM vcs_commits",
+             ('git', "SELECT COUNT(*) FROM vcs_commits "
+                     "WHERE commit_timestamp <= ?")),
             ('EditIntent',
-             "SELECT COUNT(*) FROM edit_intents", None),
+             "SELECT COUNT(*) FROM edit_intents",
+             ('intent', "SELECT COUNT(*) FROM edit_intents "
+                        "WHERE created_at <= ?")),
             ('AgentSession',
-             "SELECT COUNT(*) FROM agent_sessions", None),
+             "SELECT COUNT(*) FROM agent_sessions",
+             ('agent', "SELECT COUNT(*) FROM agent_sessions "
+                       "WHERE created_at <= ?")),
             ('ToolCall',
-             "SELECT COUNT(*) FROM tool_calls", None),
+             "SELECT COUNT(*) FROM tool_calls",
+             ('agent', "SELECT COUNT(*) FROM tool_calls "
+                       "WHERE started_at <= ?")),
             ('Deployment',
-             "SELECT COUNT(*) FROM deployment_history", None),
+             "SELECT COUNT(*) FROM deployment_history",
+             ('deploy', "SELECT COUNT(*) FROM deployment_history "
+                        "WHERE started_at <= ?")),
             # For File, we count only project_files whose project
             # still exists — orphan rows (project deleted, file rows
             # leaked) legitimately have no entity emission because
@@ -6978,12 +7005,18 @@ WantedBy=timers.target
              """SELECT COUNT(*)
                   FROM project_files pf
                   JOIN projects p ON p.id = pf.project_id
-                 WHERE pf.status = 'active'""", None),
+                 WHERE pf.status = 'active'""",
+             ('git',
+              """SELECT COUNT(*)
+                   FROM project_files pf
+                   JOIN projects p ON p.id = pf.project_id
+                  WHERE pf.status = 'active'
+                    AND pf.created_at <= ?""")),
             ('AstBuild',
              "SELECT COUNT(*) FROM ast_builds", None),
         ]
         issues = []
-        for kind, src_sql, _extra in pairs:
+        for kind, src_sql, lag in pairs:
             src_row = query_one(src_sql)
             src_n = list(src_row.values())[0] if src_row else 0
             ent_row = query_one(
@@ -6992,6 +7025,29 @@ WantedBy=timers.target
             )
             ent_n = ent_row['n'] if ent_row else 0
             delta = abs(ent_n - src_n)
+
+            # Under-projection only: recount against what the last
+            # successful ingest could have read. With no successful run
+            # on record there is no cutoff to grant and the plain
+            # comparison stands.
+            if delta > 5 and ent_n < src_n and lag:
+                adapter, lag_sql = lag
+                cut = query_one(
+                    """SELECT MAX(started_at) AS t FROM ingestion_runs
+                        WHERE adapter = ? AND status = 'ok'""",
+                    (adapter,),
+                )
+                cutoff = cut['t'] if cut else None
+                if cutoff:
+                    seen_row = query_one(lag_sql, (cutoff,))
+                    seen_n = (list(seen_row.values())[0]
+                              if seen_row else 0)
+                    if abs(ent_n - seen_n) <= 5:
+                        continue
+                    # Report the actionable part, not the lag part.
+                    src_n = seen_n
+                    delta = abs(ent_n - src_n)
+
             if delta > 5:
                 # The two directions have different causes and different
                 # remedies, and saying `ingest all` for both was wrong

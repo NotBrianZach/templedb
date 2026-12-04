@@ -104,6 +104,41 @@ def _admin_which(args) -> int:
     return 0
 
 
+def _admin_stage_gc(args) -> int:
+    """Close deploy_stage_runs that a process left open across a boot.
+
+    See services.deploy_stage.sweep_boot_orphans for why pre-boot is the
+    rule and why rows from this boot are deliberately untouched.
+    """
+    from services.deploy_stage import sweep_boot_orphans
+
+    dry = getattr(args, 'dry_run', False)
+    result = sweep_boot_orphans(dry_run=dry)
+
+    if result['boot_time'] is None:
+        print("Cannot read this boot's start time (/proc/stat btime); "
+              "nothing swept.")
+        return 1
+
+    runs = result['runs']
+    if not runs:
+        print(f"No stage runs left open before this boot "
+              f"({result['boot_time']} UTC).")
+        return 0
+
+    verb = "Would close" if dry else "Closed"
+    print(f"{verb} {len(runs)} stage run(s) open since before this boot "
+          f"({result['boot_time']} UTC):")
+    for r in runs:
+        owner = (f"session {r['session_id']}" if r['session_id']
+                 else "no session")
+        print(f"  #{r['id']:<6} {r['stage_kind']} on {r['slug']}  "
+              f"started {r['started_at']}  ({owner})")
+    if dry:
+        print("\nDry run — nothing written. Re-run without --dry-run.")
+    return 0
+
+
 def register(cli):
     """Register admin commands as subcommands under 'admin' top-level command."""
     from cli.commands.system import SystemCommands
@@ -188,6 +223,21 @@ def register(cli):
     lock_p.add_argument('--dry-run', action='store_true',
                         help='Report what would be locked and exit')
     cli.commands['admin.lock-checkouts'] = checkout_cmd.lock_checkouts
+
+    # --- admin stage-gc ---
+    # Session end closes the in-flight stage runs a session owns; a row
+    # with session_id NULL was owned by nobody and reachable by no
+    # command, so deploy_stages_have_no_stale_runs could report a row
+    # that nothing was able to close. #3779 sat open that way after a
+    # lid-close suspend mid-materialize.
+    stage_p = subparsers.add_parser(
+        'stage-gc',
+        help='Close deploy stage runs left open by a process that did '
+             'not survive the boot (a run older than this boot cannot '
+             'still be running)')
+    stage_p.add_argument('--dry-run', action='store_true',
+                         help='List what would be closed and exit')
+    cli.commands['admin.stage-gc'] = _admin_stage_gc
 
     # --- admin db ---
     db_cmd = DBCommands()

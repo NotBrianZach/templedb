@@ -61,9 +61,13 @@ def _schema():
     for stmt in (
         """CREATE TABLE IF NOT EXISTS projects (
                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, slug TEXT UNIQUE)""",
+        # created_at matters here, not just for completeness: it is how
+        # the count invariant decides whether an unprojected row is lag
+        # or a dropped projection.
         """CREATE TABLE IF NOT EXISTS project_files (
                id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER,
-               file_path TEXT, file_name TEXT, status TEXT DEFAULT 'active')""",
+               file_path TEXT, file_name TEXT, status TEXT DEFAULT 'active',
+               created_at TEXT NOT NULL DEFAULT (datetime('now')))""",
         # source_authority / observed_at are selected by the prune and
         # doctor queries, and UNIQUE(kind, external_ref) is what production
         # relies on, so all three belong here. NOT NULL is kept to match
@@ -100,6 +104,17 @@ def _schema():
         """CREATE TABLE IF NOT EXISTS tool_calls (id INTEGER PRIMARY KEY)""",
         """CREATE TABLE IF NOT EXISTS deployment_history (id INTEGER PRIMARY KEY)""",
         """CREATE TABLE IF NOT EXISTS ast_builds (id INTEGER PRIMARY KEY)""",
+        # The count invariant asks this table how much of an
+        # under-projection delta is just ingest lag. Left EMPTY by
+        # default on purpose: with no successful run on record there is
+        # no cutoff to grant, so every pair falls back to the plain ±5
+        # comparison and the assertions below stay about what they were
+        # written to be about. The lag path has its own test.
+        """CREATE TABLE IF NOT EXISTS ingestion_runs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               adapter TEXT NOT NULL,
+               started_at TEXT NOT NULL DEFAULT (datetime('now')),
+               finished_at TEXT, status TEXT)""",
         # checkouts and vcs_sessions are reached through the resolver on the
         # way to the entity tables, so they have to exist even though no
         # assertion here looks at them. Absent entirely until the suite got
@@ -280,3 +295,42 @@ def test_remedy_still_says_ingest_when_sources_exceed_entities(graph):
     assert fileish
     assert 'ingest all' in fileish[0]
     assert 'prune-orphans' not in fileish[0]
+
+
+def test_under_projection_newer_than_last_ingest_is_not_flagged(graph):
+    """Rows the last successful ingest could not have read are lag.
+
+    The ±5 tolerance was the only defence against this and it is far too
+    small on a busy table: ToolCall ran 83 rows ahead on 2026-12-04 with
+    nothing wrong. So a successful `git` run plus files created after it
+    has to report nothing, while the same files created BEFORE it still
+    report -- that second half is what keeps the check able to see a
+    projection that genuinely dropped rows.
+    """
+    from db_utils import execute, query_all
+
+    execute("INSERT INTO ingestion_runs (adapter, started_at, status) "
+            "VALUES ('git', '2026-01-01 00:00:00', 'ok')")
+
+    for i in range(10):
+        graph.file(f'src/after{i}.py')
+    execute("UPDATE project_files SET created_at = '2026-06-01 00:00:00' "
+            "WHERE file_path LIKE 'src/after%'")
+    assert not [i for i in graph.cmd._check_entity_counts_match_sources()
+                if i.startswith('File:')]
+
+    # Same rows, now older than the run that should have projected them.
+    execute("UPDATE project_files SET created_at = '2025-01-01 00:00:00' "
+            "WHERE file_path LIKE 'src/after%'")
+    flagged = [i for i in graph.cmd._check_entity_counts_match_sources()
+               if i.startswith('File:')]
+    assert flagged
+    assert 'ingest all' in flagged[0]
+    # Guard against the cutoff being read off the wrong run: a FAILED
+    # run must not license a delta.
+    execute("UPDATE ingestion_runs SET status = 'error' WHERE adapter = 'git'")
+    execute("UPDATE project_files SET created_at = '2026-06-01 00:00:00' "
+            "WHERE file_path LIKE 'src/after%'")
+    assert [i for i in graph.cmd._check_entity_counts_match_sources()
+            if i.startswith('File:')]
+    assert query_all("SELECT 1 FROM ingestion_runs WHERE status = 'ok'") == []

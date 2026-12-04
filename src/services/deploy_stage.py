@@ -163,6 +163,81 @@ def record(
     )
 
 
+def boot_time() -> Optional[str]:
+    """This boot's start time as a UTC 'YYYY-MM-DD HH:MM:SS' string.
+
+    Read from /proc/stat's `btime` field, which is the epoch second the
+    kernel booted. Returns None off Linux or if the field is absent,
+    which callers must treat as "cannot tell" rather than "no boot".
+    """
+    import datetime
+    try:
+        with open("/proc/stat") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    secs = int(line.split()[1])
+                    return datetime.datetime.utcfromtimestamp(secs).strftime(
+                        "%Y-%m-%d %H:%M:%S")
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def sweep_boot_orphans(dry_run: bool = False) -> Dict[str, Any]:
+    """Close stage runs left open by a process that did not survive the boot.
+
+    `record` closes its row on both exits, so an open row means the
+    wrapping process died without unwinding -- and that is what
+    `deploy_stages_have_no_stale_runs` reports. Session end already
+    closes the in-flight rows it owns (vcs_service, outcome='orphaned'),
+    but a row with session_id NULL is owned by nobody and was reachable
+    by no command at all: it stayed open, and the invariant stayed red,
+    permanently.
+
+    zMothership2 2026-12-04 is the case that motivated this: the lid
+    closed 11 seconds into a bza materialize, the box suspended and then
+    rebooted, and run #3779 sat open with no way to close it while the
+    two materializes after it both completed in ~40s.
+
+    The rule is the only one that needs no guesswork about pids: a run
+    that *started before this boot* cannot still be running, because
+    nothing that started before the boot is still running. Rows from
+    this boot are left alone however old they look -- a genuinely wedged
+    process is a live problem and closing its row would hide it. That
+    makes the sweep safe to run unattended, and deliberately not a
+    replacement for the invariant.
+
+    Returns {'boot_time': str|None, 'closed': int, 'runs': [...]}, with
+    `closed` 0 and `runs` the candidates when dry_run is set.
+    """
+    from db_utils import query_all
+
+    boot = boot_time()
+    if boot is None:
+        return {'boot_time': None, 'closed': 0, 'runs': []}
+
+    rows = query_all(
+        """SELECT id, stage_kind, slug, session_id, started_at
+             FROM deploy_stage_runs
+            WHERE ended_at IS NULL
+              AND started_at < ?
+            ORDER BY started_at ASC""",
+        (boot,),
+    )
+    runs = [dict(r) for r in rows]
+    if dry_run or not runs:
+        return {'boot_time': boot, 'closed': 0, 'runs': runs}
+
+    execute(
+        """UPDATE deploy_stage_runs
+              SET ended_at = datetime('now'), outcome = 'orphaned'
+            WHERE ended_at IS NULL
+              AND started_at < ?""",
+        (boot,),
+    )
+    return {'boot_time': boot, 'closed': len(runs), 'runs': runs}
+
+
 def most_recent(slug: str, kind: str) -> Optional[Dict[str, Any]]:
     """Return the most recent completed stage run for (slug, kind)."""
     row = query_one(

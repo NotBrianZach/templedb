@@ -190,5 +190,95 @@ class TestMissingTableIsTolerated(_StageRunFixture):
                              "session was not ended")
 
 
+class TestBootOrphanSweep(_StageRunFixture):
+    """`admin stage-gc` has to reach the rows end_session cannot.
+
+    end_session closes the in-flight runs a session OWNS. A row with
+    session_id NULL is owned by nobody, so it was reachable by no
+    command at all and `deploy_stages_have_no_stale_runs` reported it
+    permanently -- run #3779 on 2026-12-04, left open when the lid
+    closed 11 seconds into a bza materialize and the box then rebooted.
+    """
+
+    WITH_STAGE_RUNS = True
+    BOOT = "2026-12-04 14:29:00"
+
+    def _open_run(self, started_at, session_id=None):
+        conn = sqlite3.connect(self.db_path)
+        cur = conn.execute(
+            "INSERT INTO deploy_stage_runs "
+            "(stage_kind, slug, session_id, started_at) "
+            "VALUES ('materialize', 'demo', ?, ?)",
+            (session_id, started_at))
+        rid = cur.lastrowid
+        conn.commit()
+        conn.close()
+        return rid
+
+    def _sweep(self, boot=BOOT, **kwargs):
+        from unittest import mock
+        from services import deploy_stage
+        with mock.patch.object(deploy_stage, 'boot_time',
+                               return_value=boot):
+            return deploy_stage.sweep_boot_orphans(**kwargs)
+
+    def test_run_from_before_this_boot_is_closed(self):
+        run = self._open_run("2026-12-04 12:32:23")
+
+        result = self._sweep()
+
+        self.assertEqual(result['closed'], 1)
+        row = self._row(run)
+        self.assertIsNotNone(row['ended_at'])
+        self.assertEqual(row['outcome'], 'orphaned')
+
+    def test_run_from_this_boot_is_left_alone(self):
+        """However stale it looks, it may still be running."""
+        run = self._open_run("2026-12-04 14:30:00")
+
+        result = self._sweep()
+
+        self.assertEqual(result['closed'], 0)
+        self.assertIsNone(self._row(run)['ended_at'],
+                          "closed a run that could still be live")
+
+    def test_sessionless_run_is_reached(self):
+        """The whole point: no session end will ever cover this row."""
+        run = self._open_run("2026-12-03 01:00:00", session_id=None)
+
+        self._sweep()
+
+        self.assertEqual(self._row(run)['outcome'], 'orphaned')
+
+    def test_closed_run_keeps_its_outcome(self):
+        sid = self._new_session()
+        run = self._add_stage_run(sid, ended=True)
+
+        self._sweep()
+
+        row = self._row(run)
+        self.assertEqual(row['outcome'], 'success')
+        self.assertEqual(row['ended_at'], "2026-09-25 00:00:00")
+
+    def test_dry_run_writes_nothing(self):
+        run = self._open_run("2026-12-04 12:32:23")
+
+        result = self._sweep(dry_run=True)
+
+        self.assertEqual(result['closed'], 0)
+        self.assertEqual([r['id'] for r in result['runs']], [run])
+        self.assertIsNone(self._row(run)['ended_at'])
+
+    def test_unknown_boot_time_sweeps_nothing(self):
+        """Off Linux, 'cannot tell' must not read as 'nothing booted'."""
+        run = self._open_run("2026-12-04 12:32:23")
+
+        result = self._sweep(boot=None)
+
+        self.assertEqual(result['closed'], 0)
+        self.assertEqual(result['runs'], [])
+        self.assertIsNone(self._row(run)['ended_at'])
+
+
 if __name__ == '__main__':
     unittest.main()
