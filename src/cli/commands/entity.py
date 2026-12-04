@@ -4751,22 +4751,48 @@ WantedBy=timers.target
                 f"has no matching vcs_commits row" for r in rows]
 
     def _check_intents_have_entities(self):
-        """Invariant: every edit_intents row has a corresponding
-        entities row of kind='EditIntent'."""
+        """Invariant: every edit_intents row that the last successful
+        `intent` ingest could have seen has an EditIntent entity.
+
+        Same ingest-lag defect `_check_tool_calls_have_entities` had, and
+        the cutoff here is the same one for the same reason: entities are
+        projected by `ingest intent` on the hourly timer, so a single
+        `templedb file set` creates a row that legitimately has no entity
+        until the next run and reds this check instantly. See that
+        method's docstring for why naming `ingest intent` as the remedy
+        cannot work for such a row.
+
+        Writing code is the common case for the agent running `doctor
+        entities`, which made this one especially noisy: the fix you just
+        wrote is what reds the check you are trying to clear."""
         from db_utils import query_all
         rows = query_all(
             """SELECT i.id
                  FROM edit_intents i
                  LEFT JOIN entities e
                    ON e.kind = 'EditIntent' AND e.external_ref = CAST(i.id AS TEXT)
-                WHERE e.id IS NULL"""
+                WHERE e.id IS NULL
+                  AND i.created_at <= COALESCE(
+                        (SELECT MAX(started_at) FROM ingestion_runs
+                          WHERE adapter = 'intent' AND status = 'ok'),
+                        i.created_at)"""
         )
         return [f"EditIntent#{r['id']} not in entities table "
                 f"(run `templedb ingest intent`)" for r in rows]
 
     def _check_commits_have_entities(self):
-        """Invariant: every vcs_commits row has a corresponding
-        entities row of kind='Commit'."""
+        """Invariant: every vcs_commits row that the last successful
+        `git` ingest could have seen has a Commit entity.
+
+        Same ingest-lag defect and cutoff as
+        `_check_tool_calls_have_entities` — see there. `vcs commit` and
+        `publish run` both red this one on the spot, so it fired on the
+        very commit that carried a doctor fix. Measured 2026-12-04: 2
+        commits missing an entity, 0 of them older than the last
+        successful `git` ingest.
+
+        `commit_timestamp` is UTC, as is `ingestion_runs.started_at`, so
+        the comparison needs no conversion."""
         from db_utils import query_all
         rows = query_all(
             """SELECT c.id, c.commit_hash, p.slug
@@ -4776,7 +4802,11 @@ WantedBy=timers.target
                  LEFT JOIN entities e
                    ON e.kind = 'Commit'
                   AND e.external_ref = p.slug || '/' || c.commit_hash
-                WHERE e.id IS NULL"""
+                WHERE e.id IS NULL
+                  AND c.commit_timestamp <= COALESCE(
+                        (SELECT MAX(started_at) FROM ingestion_runs
+                          WHERE adapter = 'git' AND status = 'ok'),
+                        c.commit_timestamp)"""
         )
         return [f"Commit {r['slug']}/{r['commit_hash'][:12]} not in "
                 f"entities table (run `templedb ingest git`)" for r in rows]
@@ -7272,9 +7302,33 @@ WantedBy=timers.target
                 f"relation — run `templedb ingest nix`" for r in rows]
 
     def _check_tool_calls_have_entities(self):
-        """Invariant: every tool_calls row has a corresponding ToolCall
-        entity. Detects when agent ingest is behind after new tool
-        events landed."""
+        """Invariant: every tool_calls row that the last successful
+        `agent` ingest could have seen has a ToolCall entity. Detects
+        when agent ingest is *broken*, not merely between runs.
+
+        **It used to ask about every row and that made it red by
+        construction.** Entities are projected by `ingest agent`, which
+        runs hourly on a timer; tool_calls rows land continuously. So
+        every row created since the last run legitimately has no entity
+        yet, and on an active host that is most rows most of the time.
+        Worse, `doctor entities` is itself usually run *by* an agent, so
+        the check flagged the doctor run's own in-flight tool calls and
+        named `ingest agent` as the remedy — advice that cannot work,
+        because the next tool call re-reds it a second later. Measured
+        2026-12-04: 21 rows missing an entity, 0 of them older than the
+        last successful ingest. Zero signal, 21 issues.
+
+        The cutoff is the `started_at` of the newest ok `agent` run in
+        `ingestion_runs` — a lower bound on what that run read, since
+        rows landing mid-run may or may not have been in its SELECT.
+        A row older than that with no entity means the projection
+        actually dropped it, which is what `ingest agent` fixes. With no
+        successful run on record there is no cutoff to grant and every
+        row is genuinely unprojected, so flag them all.
+
+        Sibling precedent: `_check_entity_counts_match_sources` already
+        tolerates ±5 rows for exactly this lag, over this same table.
+        This check was the strict one by oversight, not by policy."""
         from db_utils import query_all
         rows = query_all(
             """SELECT tc.id
@@ -7283,6 +7337,10 @@ WantedBy=timers.target
                    ON e.kind = 'ToolCall'
                   AND e.external_ref = CAST(tc.id AS TEXT)
                 WHERE e.id IS NULL
+                  AND tc.started_at <= COALESCE(
+                        (SELECT MAX(started_at) FROM ingestion_runs
+                          WHERE adapter = 'agent' AND status = 'ok'),
+                        tc.started_at)
                 LIMIT 200"""  # cap since backfill can be large
         )
         return [f"ToolCall#{r['id']} not in entities table "

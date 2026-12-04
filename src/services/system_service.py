@@ -1033,12 +1033,25 @@ class SystemService:
                 return False
             return True
 
+        # Read before the rebuild so _generation_after can tell "the
+        # profile moved" from "the profile already pointed there".
+        # Exit code alone cannot answer that -- see _generation_after.
+        generation_before = (
+            self._system_profile_generation()
+            if command in ("switch", "boot") else None
+        )
+
         try:
             result = self._run_streaming(cmd, timeout=1800, should_display=_should_display)
         except Exception as e:
             raise SystemServiceError(f"Failed to run nixos-rebuild: {e}")
 
         if result['timed_out']:
+            # Still the one path that can activate a generation and
+            # record nothing: switch-to-configuration runs as a detached
+            # systemd unit, so killing nixos-rebuild does not stop it.
+            # `templedb nix scan-generations` backfills from the profile
+            # links if this fires.
             raise SystemServiceError("nixos-rebuild command timed out after 30 minutes")
 
         out = result['stdout']
@@ -1048,13 +1061,15 @@ class SystemService:
             'stdout': out,
             'stderr': err,
             'nixos_generation': self._generation_after(command,
-                                                       result['exit_code']),
+                                                       result['exit_code'],
+                                                       generation_before),
             'success': result['exit_code'] == 0,
         }
 
     SYSTEM_PROFILE = "/nix/var/nix/profiles/system"
 
-    def _generation_after(self, command: str, exit_code: int) -> Optional[int]:
+    def _generation_after(self, command: str, exit_code: int,
+                          generation_before: Optional[int] = None) -> Optional[int]:
         """The NixOS generation this rebuild produced, or None.
 
         Only `switch` and `boot` move the system profile. `test` activates
@@ -1064,12 +1079,35 @@ class SystemService:
         dry_run has already rewritten command to dry-activate/dry-build by
         the time we get here, so those fall out of the check naturally.
 
-        A failed rebuild gets None for the same reason: the profile did not
-        move, so whatever it points at is not this deployment's.
+        **A nonzero exit does NOT mean the profile did not move**, which is
+        what this used to assume. `switch-to-configuration` exits 101 when
+        activation succeeded but some units failed to restart: the
+        generation is built, linked and live, and only the restart of
+        something incidental failed. nixos-rebuild propagates that 101, so
+        the old `exit_code != 0 -> None` turned a real generation into a
+        None, and `switch_system`'s `if result['success']` then skipped
+        recording entirely -- no nix_generations row and no
+        system_deployments row either, which is why the gap did not look
+        like a `record_generation` failure. zMothership2 lost generations
+        402 (2026-12-02, exit 101) and 403 (2026-12-03, exit 101, and the
+        LIVE system) that way before `generation_log_covers_profile_links`
+        reported the hole.
+
+        So the question asked is whether the profile actually moved, with
+        the exit code only used to pick a floor: on success the live number
+        is this rebuild's whatever it was before, and on failure it counts
+        only if it is higher than where we started.
         """
-        if exit_code != 0 or command not in ("switch", "boot"):
+        if command not in ("switch", "boot"):
             return None
-        return self._system_profile_generation()
+        live = self._system_profile_generation()
+        if exit_code == 0:
+            return live
+        if live is None or generation_before is None:
+            # Nothing to compare against -- stay with the old
+            # conservative answer rather than guess.
+            return None
+        return live if live > generation_before else None
 
     def _system_profile_generation(self) -> Optional[int]:
         """Read the live generation number from the system profile symlink.
@@ -1144,7 +1182,13 @@ class SystemService:
             project['id'],
             str(checkout_path),
             str(config_path),
-            1 if result['success'] else 0,  # Only mark active if successful
+            # Active means "this is the live system", which is a question
+            # about the profile and not about the exit code: an exit-101
+            # switch (activation fine, a unit failed to restart) produced
+            # the generation now booted. result['nixos_generation'] is
+            # already non-None only when the profile moved -- see
+            # _generation_after -- so it is the right witness here.
+            1 if (result['success'] or result.get('nixos_generation')) else 0,
             # Deliberately NOT falling back to result['generation'] here:
             # that's the home-manager generation, a separate numbering from
             # NixOS generations, and conflating them in a column named
@@ -1159,8 +1203,12 @@ class SystemService:
 
         logger.info(f"Recorded deployment {deployment_id} for {project_slug}")
 
-        # Record NixOS generation with VCS linkage
-        if result['success']:
+        # Record NixOS generation with VCS linkage. Gated on a generation
+        # having actually appeared rather than on success, so a partially
+        # failed switch that nonetheless went live still gets a
+        # nix_generations row -- the alternative is a hole in the log that
+        # only generation_log_covers_profile_links ever notices.
+        if result['success'] or result.get('nixos_generation'):
             try:
                 self._record_nix_generation(
                     project_slug=project_slug,
@@ -1542,7 +1590,13 @@ class SystemService:
             hm_result = self._rebuild_home_manager(checkout_path)
             result['home_manager'] = hm_result
 
-        if not dry_run and result['success']:
+        # Record a switch that moved the system profile even if
+        # nixos-rebuild exited nonzero. Exit 101 from
+        # switch-to-configuration means "activated, but a unit failed to
+        # restart" -- the generation is live, and skipping the record
+        # because of it is what silently stopped the generation log on
+        # zMothership2 at 401 while 403 was running.
+        if not dry_run and (result['success'] or result.get('nixos_generation')):
             self.record_deployment(project_slug, checkout_path, config_path, 'switch', result)
 
         return result

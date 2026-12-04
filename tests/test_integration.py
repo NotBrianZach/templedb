@@ -1296,6 +1296,86 @@ class TestToolCalls:
         conn.close()
         assert rel == 2
 
+    def _seed_tool_call_at(self, populated_env, rid, sid, name, when):
+        """Insert one tool_calls row with an explicit started_at."""
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute(
+            """INSERT INTO tool_calls
+                   (run_id, session_id, tool_name, started_at, status)
+                 VALUES (?, ?, ?, ?, 'unknown')""",
+            (rid, sid, name, when),
+        )
+        tc_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.commit()
+        conn.close()
+        return tc_id
+
+    def test_doctor_tool_calls_tolerates_ingest_lag(self, populated_env,
+                                                    capsys):
+        """every_tool_call_has_entity must flag only rows the last
+        successful `agent` ingest could already have seen.
+
+        Entities are projected by an hourly ingest while tool_calls land
+        continuously, so a row newer than the last run has no entity yet
+        and that is not drift — it is the clock. Before the cutoff this
+        check flagged those rows and told the operator to run `ingest
+        agent`, which cannot help: the doctor run is itself usually an
+        agent, so its own in-flight calls re-red the check immediately.
+        A row *older* than the cutoff with no entity is the real bug."""
+        import argparse
+        from cli.commands.entity import EntityCommands
+        sid, rid = self._seed_agent_session(populated_env)
+        old_id = self._seed_tool_call_at(populated_env, rid, sid,
+                                         'Read', '2020-01-01 00:00:00')
+        new_id = self._seed_tool_call_at(populated_env, rid, sid,
+                                         'Edit', '2020-01-03 00:00:00')
+        # Neither row has an entity, and the only successful agent ingest
+        # on record ran between them.
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute("DELETE FROM ingestion_runs WHERE adapter = 'agent'")
+        conn.execute(
+            """INSERT INTO ingestion_runs
+                   (adapter, started_at, finished_at, status)
+                 VALUES ('agent', '2020-01-02 00:00:00',
+                         '2020-01-02 00:00:01', 'ok')"""
+        )
+        conn.commit()
+        conn.close()
+
+        rc = EntityCommands().doctor_entities(argparse.Namespace(
+            check='every_tool_call_has_entity'
+        ))
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert f'ToolCall#{old_id} ' in out, \
+            "a row older than the last ingest is genuine dropped projection"
+        assert f'ToolCall#{new_id} ' not in out, \
+            "a row newer than the last ingest is lag, not drift"
+
+    def test_doctor_tool_calls_flags_all_when_never_ingested(
+            self, populated_env, capsys):
+        """With no successful `agent` ingest on record there is no lag to
+        grant — nothing has been projected, so every row is flagged."""
+        import argparse
+        from cli.commands.entity import EntityCommands
+        sid, rid = self._seed_agent_session(populated_env)
+        old_id = self._seed_tool_call_at(populated_env, rid, sid,
+                                         'Read', '2020-01-01 00:00:00')
+        new_id = self._seed_tool_call_at(populated_env, rid, sid,
+                                         'Edit', '2020-01-03 00:00:00')
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute("DELETE FROM ingestion_runs WHERE adapter = 'agent'")
+        conn.commit()
+        conn.close()
+
+        rc = EntityCommands().doctor_entities(argparse.Namespace(
+            check='every_tool_call_has_entity'
+        ))
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert f'ToolCall#{old_id} ' in out
+        assert f'ToolCall#{new_id} ' in out
+
     def test_tool_list_and_stats(self, populated_env, capsys):
         import argparse
         from cli.commands.tool import ToolCommands
