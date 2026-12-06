@@ -2735,6 +2735,56 @@ SELECT v.id                                   AS id,
   FROM vcs_file_states v
   JOIN vcs_commits c ON c.id = v.commit_id;
 
+-- History as a query surface. See
+-- migrations/150_file_history_commit_diff.sql for what shaped these:
+-- project_slug via vcs_commits so a hard-deleted file keeps its past;
+-- file_path read straight off the denormalised column so the index
+-- below can serve `WHERE file_path = ?` (a COALESCE fallback makes it a
+-- computed expression and forces a scan, which is why 150 finishes
+-- migration 118's backfill instead); and content_hash masked on
+-- deletes the way commit_files masks it.
+CREATE VIEW IF NOT EXISTS file_history AS
+SELECT p.slug                 AS project_slug,
+       vfs.file_path          AS file_path,
+       vfs.file_id            AS file_id,
+       c.commit_hash          AS revision,
+       c.commit_timestamp     AS observed_at,
+       c.author               AS author,
+       c.commit_message       AS commit_message,
+       c.branch_id            AS branch_id,
+       vfs.change_type        AS change_type,
+       vfs.old_content_hash   AS old_content_hash,
+       CASE WHEN vfs.change_type = 'deleted' THEN NULL
+            ELSE vfs.content_hash END AS content_hash,
+       CASE WHEN vfs.change_type = 'deleted' THEN NULL
+            ELSE vfs.line_count END   AS line_count
+  FROM vcs_file_states vfs
+  JOIN vcs_commits c ON c.id = vfs.commit_id
+  JOIN projects    p ON p.id = c.project_id;
+
+CREATE VIEW IF NOT EXISTS commit_diff AS
+SELECT p.slug                 AS project_slug,
+       c.commit_hash          AS revision,
+       c.commit_timestamp     AS committed_at,
+       c.author               AS author,
+       c.commit_message       AS commit_message,
+       c.branch_id            AS branch_id,
+       c.session_id           AS session_id,
+       vfs.file_path          AS file_path,
+       vfs.file_id            AS file_id,
+       vfs.change_type        AS change_type,
+       vfs.old_content_hash   AS old_content_hash,
+       CASE WHEN vfs.change_type = 'deleted' THEN NULL
+            ELSE vfs.content_hash END AS new_content_hash,
+       CASE WHEN vfs.change_type = 'deleted' THEN NULL
+            ELSE vfs.line_count END   AS line_count
+  FROM vcs_commits c
+  JOIN vcs_file_states vfs ON vfs.commit_id = c.id
+  JOIN projects        p   ON p.id = c.project_id;
+
+CREATE INDEX IF NOT EXISTS idx_vcs_file_states_path
+    ON vcs_file_states (file_path);
+
 CREATE VIEW IF NOT EXISTS compound_values_view AS
 SELECT
     id,

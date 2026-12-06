@@ -58,6 +58,200 @@ class MergeResult:
     error_message: Optional[str] = None
 
 
+def _terminate(lines: List[str]) -> None:
+    """Give the last line a newline so a marker cannot glue onto it.
+
+    In place, and only ever called while emitting conflict markers —
+    never on conflict-free output, which is why the no-invention
+    invariant can be stated over that output without an exception. A
+    file whose last line has no terminator is the one case where a
+    marker and real content would otherwise share a line, and `<<<<<<<
+    ours` in the middle of a line of code is worse than a newline this
+    did not strictly have.
+    """
+    if lines and not lines[-1].endswith('\n'):
+        lines[-1] += '\n'
+
+
+class _Side:
+    """One side's diff against base, as opcodes plus its change ranges.
+
+    `changes` is the list of base ranges this side did not carry through
+    unchanged — `(lo, hi)` per non-equal opcode, zero-width for a pure
+    insertion. Those ranges, not runs of modified base lines, are what
+    hunks are built from: two changes that merely *touch* (ours deletes
+    base line 3, theirs rewrites base line 2) are independent and must
+    stay independent. Building hunks from runs of modified lines merges
+    them, and the result is a conflict in code where the two sides never
+    disagreed — which was failure case 3 in the 2026-12-05 measurement,
+    and is the easiest thing to get wrong here.
+
+    autojunk=False matters and is not a style choice. SequenceMatcher's
+    default treats any line occurring in more than 1% of a sequence over
+    200 lines as junk and refuses to match on it — which on real source
+    files means blank lines, `}`, `)` and `import` lines stop anchoring
+    the diff, and hunks grow to swallow the unanchored regions between
+    them. A merge built on that reports conflicts in untouched code.
+    """
+
+    def __init__(self, base: List[str], side: List[str]):
+        self.side = side
+        self.ops = difflib.SequenceMatcher(
+            None, base, side, autojunk=False).get_opcodes()
+        self.changes = [(i1, i2) for tag, i1, i2, _, _ in self.ops
+                        if tag != 'equal']
+
+    def content_for(self, lo: int, hi: int) -> List[str]:
+        """This side's content for the base range [lo, hi).
+
+        Reconstructed from the opcodes rather than read off an index
+        map. The map version cannot express the split above: once a hunk
+        boundary falls inside the *other* side's changed region, there
+        is no aligned index to look up, so the two formulations are not
+        interchangeable.
+
+        Callers must only pass ranges that contain whole changes of this
+        side — which hunk construction guarantees, since it merges any
+        change that overlaps the range. A partially-cut change would
+        emit half a replacement.
+
+        An insertion at boundary `hi` belongs to the next hunk, not this
+        one; the exception is the zero-width hunk (lo == hi), which
+        exists precisely to settle insertions at that boundary.
+        """
+        out: List[str] = []
+        for tag, i1, i2, j1, j2 in self.ops:
+            if tag == 'equal':
+                a, b = max(i1, lo), min(i2, hi)
+                if a < b:
+                    out.extend(self.side[j1 + (a - i1):j1 + (b - i1)])
+            elif i1 == i2:
+                # Insertions at either boundary belong to this hunk, and
+                # cannot be double-counted: _hunks merges any two ranges
+                # that touch, so distinct hunks are strictly separated
+                # (next lo > prev hi) and no boundary is shared. Every
+                # insertion is itself a zero-width range in `changes`,
+                # so it always lands inside exactly one hunk.
+                if lo <= i1 <= hi:
+                    out.extend(self.side[j1:j2])
+            elif lo <= i1 and i2 <= hi:
+                out.extend(self.side[j1:j2])
+        return out
+
+
+def _hunks(so: '_Side', st: '_Side') -> List[Tuple[int, int]]:
+    """Base ranges where the two sides' changes have to be reconciled.
+
+    Every change from either side, merged when the ranges overlap *or
+    merely touch* (`lo <= prev_hi`). Touching has to merge, for two
+    independent reasons:
+
+      - Both sides inserting at the same boundary is a real collision.
+        Those are zero-width ranges, so a strict-overlap test is false
+        for them and they would be settled separately — emitting ours
+        then theirs, a combination neither side wrote.
+      - It is what `git merge-file` does, which matters because git is
+        the oracle. Measured 2026-12-05: ours deleting base line 4 while
+        theirs rewrites base line 3 is a *conflict* in git, and merges
+        cleanly only once an untouched line separates them.
+
+    The 2026-12-05 report records git as calling that adjacent case
+    clean; it does not. Diverging the other way would be worse than a
+    failed differential test — being more willing to auto-merge than
+    git, in the engine behind `--if-match`, is the risk this whole
+    change exists to remove.
+
+    Touching-merges also makes hunks strictly separated (next lo > prev
+    hi), which is what lets `content_for` claim insertions at both of
+    its boundaries without double-counting.
+    """
+    hunks: List[Tuple[int, int]] = []
+    for lo, hi in sorted(so.changes + st.changes):
+        if hunks and lo <= hunks[-1][1]:
+            hunks[-1] = (hunks[-1][0], max(hunks[-1][1], hi))
+            continue
+        hunks.append((lo, hi))
+    return hunks
+
+
+def merge3(
+    base: List[str],
+    ours: List[str],
+    theirs: List[str],
+    ours_label: str = 'ours',
+    theirs_label: str = 'theirs',
+) -> Tuple[List[str], List[Dict]]:
+    """Longest-common-subsequence diff3.
+
+    Returns (merged_lines, conflicts). `conflicts` is empty exactly when
+    the merge is clean; each entry carries the three sides of one region
+    so a caller can render or record them without re-deriving anything.
+
+    Lines are expected with line endings kept (`splitlines(keepends=True)`).
+    """
+    so = _Side(base, ours)
+    st = _Side(base, theirs)
+
+    out: List[str] = []
+    conflicts: List[Dict] = []
+
+    def settle(b_slice, o_slice, t_slice):
+        """Emit one hunk, or record it as a conflict.
+
+        The three equality tests are the whole point of a three-way
+        merge, and the third is the one a two-way diff cannot make: when
+        both sides made the *same* edit there is nothing to choose
+        between, so it is not a conflict. The old code reported those as
+        conflicts whenever the lengths happened to line up.
+        """
+        if o_slice == b_slice:
+            out.extend(t_slice)
+            return
+        if t_slice == b_slice:
+            out.extend(o_slice)
+            return
+        if o_slice == t_slice:
+            out.extend(o_slice)
+            return
+
+        # Genuinely divergent. Emit all three sides and invent nothing.
+        # The `|||||||` base section is diff3's, and the reason to keep
+        # it is that a conflict with no base is unresolvable without
+        # going back to the database: you cannot tell an addition from a
+        # deletion by looking at ours and theirs alone.
+        _terminate(out)
+        out.append(f'<<<<<<< {ours_label}\n')
+        out.extend(o_slice)
+        _terminate(out)
+        out.append('||||||| base\n')
+        out.extend(b_slice)
+        _terminate(out)
+        out.append('=======\n')
+        out.extend(t_slice)
+        _terminate(out)
+        out.append(f'>>>>>>> {theirs_label}\n')
+        conflicts.append({
+            'line': len(out),
+            'base': ''.join(b_slice),
+            'ours': ''.join(o_slice),
+            'theirs': ''.join(t_slice),
+        })
+
+    # Walk base once, emitting the untouched stretches between hunks
+    # verbatim. `lo == hi` is the pure-insertion hunk: content that
+    # corresponds to no base line at all, which the old loop had nowhere
+    # to put because it only ever stepped forward through base — and is
+    # why an append (an insertion at boundary len(base)) vanished.
+    pos = 0
+    for lo, hi in _hunks(so, st):
+        out.extend(base[pos:lo])
+        settle(base[lo:hi], so.content_for(lo, hi), st.content_for(lo, hi))
+        pos = hi
+    out.extend(base[pos:])
+
+    return out, conflicts
+
+
 class ThreeWayMerge:
     """Performs three-way merge with conflict detection"""
 
@@ -134,99 +328,59 @@ class ThreeWayMerge:
         theirs: FileVersion,
         base: FileVersion
     ) -> Tuple[bool, Optional[str], Optional[MergeConflict]]:
-        """Three-way merge using diff3 algorithm"""
+        """Three-way merge using the diff3 algorithm.
 
-        # Split into lines
+        What was here before advanced three cursors in lockstep inside
+        one loop bounded by `base`, which is a zip of three lists rather
+        than a merge. It was correct in exactly one case — all three the
+        same length, differing only by substitution — and wrong in three
+        measurable ways (reproduced 2026-12-05 against
+        `git merge-file -p --diff3`):
+
+          (a) every branch incremented all three indices, so a single
+              insertion on one side shifted that side's cursor
+              permanently out of alignment and every comparison after it
+              was between unrelated lines. That is where the nonsense
+              conflict regions came from — `delta` paired against `ECHO`
+              with neither side having touched either.
+          (b) `while i_base < len(base_lines)` with no drain of
+              `ours_lines[i_ours:]`, so **lines appended at EOF were
+              never emitted** — and with `conflicts` empty the function
+              returned success. Append two lines, merge, get silence and
+              exit 0. Appending is the most common edit an agent makes,
+              and CLAUDE.md tells every agent that `--if-match` "costs
+              you nothing" because a moved base is three-way merged
+              rather than refused. This was the engine behind that
+              promise.
+          (c) the two `unified_diff` results were computed and then
+              never read. The information needed for a correct merge was
+              produced and discarded two lines above the broken loop.
+
+        The replacement aligns on *stable* regions — base lines that
+        neither side deleted or replaced — which is what makes it a
+        merge: between two stable lines each side's edit is recovered as
+        a whole, so an insertion on one side and an edit on the other
+        land in different hunks instead of desyncing a cursor.
+
+        Two invariants, both violated by the old code and both property
+        tested:
+
+          1. **No invention.** Every line of a conflict-free result
+             appears in base, ours or theirs. (a) violated this by
+             construction once the indices drifted.
+          2. **No silent loss.** A line present in ours and absent from
+             base is either in the output or inside a conflict region.
+             (b) violated this.
+        """
         ours_lines = ours.content.splitlines(keepends=True)
         theirs_lines = theirs.content.splitlines(keepends=True)
         base_lines = base.content.splitlines(keepends=True)
 
-        # Compute diffs
-        ours_diff = list(difflib.unified_diff(base_lines, ours_lines, lineterm=''))
-        theirs_diff = list(difflib.unified_diff(base_lines, theirs_lines, lineterm=''))
+        merged_lines, conflicts = merge3(base_lines, ours_lines, theirs_lines)
 
-        # Try to merge line by line
-        merged_lines = []
-        conflicts = []
-
-        i_ours = 0
-        i_theirs = 0
-        i_base = 0
-
-        # Simple merge strategy: check each line
-        while i_base < len(base_lines):
-            base_line = base_lines[i_base]
-            ours_line = ours_lines[i_ours] if i_ours < len(ours_lines) else None
-            theirs_line = theirs_lines[i_theirs] if i_theirs < len(theirs_lines) else None
-
-            # If both unchanged, keep base
-            if base_line == ours_line == theirs_line:
-                merged_lines.append(base_line)
-                i_base += 1
-                i_ours += 1
-                i_theirs += 1
-
-            # If ours changed but not theirs
-            elif base_line == theirs_line and ours_line != base_line:
-                merged_lines.append(ours_line if ours_line else '')
-                i_base += 1
-                i_ours += 1
-                i_theirs += 1
-
-            # If theirs changed but not ours
-            elif base_line == ours_line and theirs_line != base_line:
-                merged_lines.append(theirs_line if theirs_line else '')
-                i_base += 1
-                i_ours += 1
-                i_theirs += 1
-
-            # Both changed differently - conflict
-            else:
-                # Collect conflicting region
-                conflict_ours = []
-                conflict_theirs = []
-                conflict_base = []
-
-                # Simple approach: mark this section as conflict
-                while (i_base < len(base_lines) and
-                       (i_ours >= len(ours_lines) or ours_lines[i_ours] != base_lines[i_base]) and
-                       (i_theirs >= len(theirs_lines) or theirs_lines[i_theirs] != base_lines[i_base])):
-
-                    if i_base < len(base_lines):
-                        conflict_base.append(base_lines[i_base])
-                        i_base += 1
-
-                    if i_ours < len(ours_lines):
-                        conflict_ours.append(ours_lines[i_ours])
-                        i_ours += 1
-
-                    if i_theirs < len(theirs_lines):
-                        conflict_theirs.append(theirs_lines[i_theirs])
-                        i_theirs += 1
-
-                    # Safety: limit conflict region size
-                    if len(conflict_base) > 100:
-                        break
-
-                # Add conflict markers
-                merged_lines.append(f"<<<<<<< ours\n")
-                merged_lines.extend(conflict_ours)
-                merged_lines.append(f"=======\n")
-                merged_lines.extend(conflict_theirs)
-                merged_lines.append(f">>>>>>> theirs\n")
-
-                conflicts.append({
-                    'line': len(merged_lines),
-                    'ours': ''.join(conflict_ours),
-                    'theirs': ''.join(conflict_theirs),
-                    'base': ''.join(conflict_base)
-                })
-
-        # If no conflicts, return merged content
         if not conflicts:
             return True, ''.join(merged_lines), None
 
-        # Has conflicts
         conflict = MergeConflict(
             file_path=file_path,
             conflict_type=ConflictType.CONTENT_CONFLICT,
