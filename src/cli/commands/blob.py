@@ -344,16 +344,95 @@ class BlobCommands(Command):
         ('sync_cache',          'content_hash'),
         ('deployment_snapshots', 'content_hash'),
         ('code_symbols',        'content_hash'),
+
+        # Added 2026-12-06. Every one of these was invisible to the
+        # classification test, because `_live_hash_columns` matched the
+        # literal substring 'content_hash' and none of these column
+        # names contain it. So the guard whose whole purpose is "a
+        # referent missing from this list means gc deletes live
+        # content" had a blind spot shaped exactly like the columns
+        # below. The test now derives any *_hash column; see there.
+        #
+        # deploy_stage_runs.{input,output}_hash are POLYMORPHIC: a
+        # vcs_commit stage puts a commit hash in them (see
+        # cli/commands/vcs.py, _stage_parent_hash) while a file-set
+        # stage puts a content hash. Measured: 1,883 of 3,549
+        # input_hash values and 2,222 of 3,878 output_hash values are
+        # real content_blobs hashes. Listing a polymorphic column here
+        # over-spares some blobs that are only pinned by a commit
+        # hash that happens to collide with nothing -- harmless. The
+        # converse is not: migration 104 exists so a chain can be
+        # followed BY HASH, and collecting the blob turns a stage run
+        # into a dangling pointer.
+        ('deploy_stage_runs',   'input_hash'),
+        ('deploy_stage_runs',   'output_hash'),
+        ('deployment_cache',    'deps_hash'),
+        ('deployment_cache',    'files_hash'),
+        ('nix_flake_metadata',  'flake_lock_hash'),
+
+        # Empty today (0 rows), and listed anyway -- the same call the
+        # existing list already makes for deployment_snapshots. These
+        # three are about to stop being empty: the conflict-episode
+        # work points them at the three sides of a conflict, and a
+        # base_hash is frequently an UNCOMMITTED materialise-point
+        # blob, i.e. one that nothing else references and that the
+        # 7-day age gate would then collect a week later. Spare them
+        # before the writer lands, not after.
+        ('vcs_merge_files',     'base_hash'),
+        ('vcs_merge_files',     'ours_hash'),
+        ('vcs_merge_files',     'theirs_hash'),
     ]
 
-    # Columns named like a blob hash that are not one. Each is an
-    # aggregate fingerprint over many files, so it can never equal a
-    # single blob's hash — verified empirically on 2026-10-06 (0 of 16
-    # live values matched content_blobs).
+    # Columns named like a blob hash that are not one. Measured against
+    # the live database rather than read off the column name -- the
+    # same principle the code_symbols note above states: for a
+    # destructive operation, matching the data beats matching the
+    # comment. Counts are (non-null values, how many matched a blob) on
+    # 2026-12-06; every one matched zero.
+    #
+    # Three groups, and the reason each can never be a blob hash:
+    #   - commit hashes (TempleDB's own 16-hex ids, or git's 40-hex)
+    #   - nix identifiers (store path hash, NAR hash, closure hash)
+    #   - aggregate fingerprints over many files, so they cannot equal
+    #     any single blob's hash
     NOT_BLOB_HASHES: List[Tuple[str, str]] = [
-        ('deployment_cache',          'content_hash'),
-        ('deployment_cache_stats',    'content_hash'),
-        ('edge_function_deployments', 'content_hash'),
+        # Aggregate fingerprints (the original three).
+        ('deployment_cache',          'content_hash'),     # 2, 0
+        ('deployment_cache_stats',    'content_hash'),     # 12, 0
+        ('edge_function_deployments', 'content_hash'),     # 0, 0
+
+        # Commit hashes.
+        ('vcs_commits',               'commit_hash'),      # 2126, 0
+        ('vcs_commits',               'git_commit_hash'),  # 261, 0
+        ('sync_vcs_commits',          'commit_hash'),      # 1901, 0
+        ('project_files',             'last_commit_hash'), # 1433, 0
+        ('deployment_history',        'commit_hash'),      # 38, 0
+        ('nix_generations',           'commit_hash'),      # 227, 0
+        ('report_implementations',    'commit_hash'),      # 87, 0
+        ('commit_hash_migration_126', 'old_hash'),         # 262, 0
+        ('commit_hash_migration_126', 'new_hash'),         # 262, 0
+        ('commit_hash_migration_137', 'old_hash'),         # 81, 0
+        ('commit_hash_migration_137', 'new_hash'),         # 81, 0
+
+        # Nix identifiers.
+        ('nix_store_paths',           'store_hash'),       # 14857, 0
+        ('nix_store_paths',           'nar_hash'),         # 4935, 0
+        ('nix_closures',              'closure_hash'),     # 231, 0
+        ('nix_cache_entries',         'file_hash'),        # 0, 0
+        ('nix_eval_cache',            'input_hash'),       # 0, 0
+
+        # Other non-content hashes.
+        ('schema_version',            'file_hash'),        # 112, 0
+        ('ast_builds',                'output_hash'),      # 27, 0
+        ('ast_builds',                'ast_snapshot_hash'),  # 0, 0
+        ('claim_evidence',            'evidence_hash'),    # 0, 0
+        ('tool_calls',                'args_hash'),        # 0, 0
+        ('tool_calls',                'result_hash'),      # 0, 0
+
+        # The audit log of what gc already deleted. Listing it as a
+        # referent would make every past deletion pin the blob it
+        # recorded deleting, which is circular.
+        ('blob_deletions',            'hash_sha256'),      # 23, 0
     ]
 
     # An orphan younger than this is probably not garbage: `file set`

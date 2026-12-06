@@ -604,19 +604,62 @@ class ReferentCoverageTest(unittest.TestCase):
     deletes content something still points at. Names alone are not
     enough to tell a blob hash from an aggregate fingerprint — four
     columns called content_hash are not blob hashes at all — so the
-    rule is that every %content_hash% column in the live schema must
-    appear in exactly one of the two lists. A migration that adds one
-    and classifies neither fails here rather than in production.
+    rule is that every hash column in the live schema must appear in
+    exactly one of the two lists. A migration that adds one and
+    classifies neither fails here rather than in production.
+
+    **The derivation widened on 2026-12-06, and the old one had a hole
+    big enough to matter.** It matched the literal substring
+    'content_hash', which meant a blob-referencing column whose name
+    did not contain it was invisible to this test *and* absent from
+    BLOB_REFERENTS — so the guard reported full coverage while the gc
+    could not see:
+
+        deploy_stage_runs.input_hash     1,883 of 3,549 are blob hashes
+        deploy_stage_runs.output_hash    2,222 of 3,878
+        deployment_cache.deps_hash             2 of 2
+        deployment_cache.files_hash            1 of 2
+        nix_flake_metadata.flake_lock_hash     2 of 6
+        vcs_merge_files.base_hash        0 rows, but a referent by
+        vcs_merge_files.ours_hash        construction — the conflict
+        vcs_merge_files.theirs_hash      episode work populates them
+
+    Exposure when measured was 1 blob / 59 bytes reachable *only* via
+    an unseen column (a deploy_stage_runs.input_hash from the
+    2026-10-27 rebase-feature window), already past the 7-day age gate
+    — so the next `--apply` would have taken it. The other 2,669
+    unseen-referenced blobs survived by redundancy rather than by
+    design, which is luck and not a property.
+
+    Matching any *_hash column makes ~23 more columns visible, all of
+    which are now explicitly in NOT_BLOB_HASHES with their measured
+    (non-null, matched) counts. The cost of the wider net is having to
+    classify commit hashes and nix store hashes by hand; the benefit is
+    that a new blob-referencing column cannot be named around the
+    guard.
     """
 
     def _live_hash_columns(self, conn):
+        """Every (table, column) that could hold a content_blobs hash.
+
+        Any column ending in `_hash`, plus `hash_sha256`. Deliberately
+        over-broad: a false positive costs one line in
+        NOT_BLOB_HASHES, a false negative costs content.
+
+        content_blobs.hash_sha256 itself is excluded — it is the
+        identity column, not a reference to one.
+        """
         cols = set()
         for (tbl,) in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT LIKE 'sqlite_%'"):
             for row in conn.execute(f'PRAGMA table_info("{tbl}")'):
-                if 'content_hash' in row[1]:
-                    cols.add((tbl, row[1]))
+                col = row[1]
+                if not (col.endswith('_hash') or col == 'hash_sha256'):
+                    continue
+                if (tbl, col) == ('content_blobs', 'hash_sha256'):
+                    continue
+                cols.add((tbl, col))
         return cols
 
     def test_every_hash_column_is_classified(self):
@@ -656,22 +699,189 @@ class ReferentCoverageTest(unittest.TestCase):
             BlobCommands.NOT_BLOB_HASHES)
         self.assertFalse(both, f"classified twice: {sorted(both)}")
 
-    def test_doctor_check_agrees_with_gc(self):
+    def test_the_liveness_view_and_the_gc_list_agree(self):
+        """Two copies of the reference set must not drift.
+
+        The gc's set lives in Python (BLOB_REFERENTS); the
+        `blob_references` view is the same set in SQL, so that doctor,
+        the GUI and ad-hoc queries can reason about blob safety without
+        reimplementing it. Two copies of a safety-critical list is
+        exactly the setup where one gets a new referent and the other
+        does not, so this pins them together.
+
+        Pairs come from the view's SQL TEXT, not from its rows: a
+        referent whose table is currently empty contributes no rows,
+        and vcs_merge_files -- the referent this whole change exists to
+        protect -- is empty today. Reading rows would pass while the
+        view had been silently gutted.
+        """
+        import re
+
+        from cli.commands.blob import BlobCommands
+
+        db = os.environ.get('TEMPLEDB_REAL_DB') or str(
+            Path.home() / '.local/share/templedb/templedb.sqlite')
+        if not Path(db).exists():
+            self.skipTest(f'no populated database at {db}')
+        conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        try:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='view' "
+                "AND name='blob_references'").fetchone()
+        finally:
+            conn.close()
+        if not row:
+            self.skipTest('blob_references view not present (migration 151)')
+
+        in_view = set(re.findall(r"'([a-z0-9_]+)',\s*'([a-z0-9_]+)'",
+                                 row[0]))
+        self.assertTrue(in_view, 'extracted no pairs — view shape changed?')
+
+        in_code = set(BlobCommands.BLOB_REFERENTS)
+        self.assertEqual(
+            in_view, in_code,
+            f"blob_references and BLOB_REFERENTS disagree.\n"
+            f"  only in the view: {sorted(in_view - in_code)}\n"
+            f"  only in the code: {sorted(in_code - in_view)}")
+
+    def test_nothing_in_not_blob_hashes_actually_holds_a_blob_hash(self):
+        """The empirical check, which catches MISclassification.
+
+        The test above catches a column nobody classified. This one
+        catches a column classified wrongly — put a real referent in
+        NOT_BLOB_HASHES and gc deletes live content while every other
+        test stays green. Names cannot settle it (four columns called
+        content_hash are not blob hashes, and three columns that are
+        blob hashes are called base/ours/theirs_hash), so settle it
+        against the data.
+
+        One matching value is enough to fail. A column that holds blob
+        hashes only sometimes is still a referent --
+        deploy_stage_runs.input_hash is polymorphic and roughly half
+        its values are blob hashes.
+        """
+        from cli.commands.blob import BlobCommands
+
+        db = os.environ.get('TEMPLEDB_REAL_DB') or str(
+            Path.home() / '.local/share/templedb/templedb.sqlite')
+        if not Path(db).exists():
+            self.skipTest(f'no populated database at {db}')
+        conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        try:
+            if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='content_blobs'").fetchone():
+                self.skipTest(f'{db} has no content_blobs table')
+            blobs = {r[0] for r in conn.execute(
+                'SELECT hash_sha256 FROM content_blobs')}
+            self.assertTrue(blobs, 'no blobs — nothing to measure against')
+
+            present = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            offenders = {}
+            for tbl, col in BlobCommands.NOT_BLOB_HASHES:
+                if tbl not in present:
+                    continue
+                hits = sum(
+                    1 for (v,) in conn.execute(
+                        f'SELECT "{col}" FROM "{tbl}" '
+                        f'WHERE "{col}" IS NOT NULL')
+                    if v in blobs)
+                if hits:
+                    offenders[(tbl, col)] = hits
+        finally:
+            conn.close()
+
+        self.assertFalse(
+            offenders,
+            f"column(s) in NOT_BLOB_HASHES do hold real content_blobs "
+            f"hashes: {offenders}. Move each to BLOB_REFERENTS — gc "
+            f"currently deletes blobs they pin.")
+
+    def test_doctor_check_does_not_keep_its_own_referent_list(self):
         """The check and the collector must use the same referent set.
 
         If they drift, doctor reports a budget the gc cannot reclaim
-        (or worse, stays green over content gc is about to delete).
+        — or worse, stays green over content gc is about to delete.
+
+        This used to assert that every BLOB_REFERENTS pair appeared
+        literally in the doctor check's source, because the check kept
+        its own copy of the list. It caught a real drift on 2026-12-06
+        (the collector grew to seventeen referents while the check
+        still counted nine), and the fix was to delete the second copy
+        rather than keep testing it. So the assertion inverts: the
+        check must import the list and must NOT spell any pair itself.
         """
         import inspect
         from cli.commands.blob import BlobCommands
         from cli.commands.entity import EntityCommands
+
         src = inspect.getsource(
             EntityCommands._check_blob_orphans_within_budget)
-        for tbl, col in BlobCommands.BLOB_REFERENTS:
-            self.assertIn(
-                f"('{tbl}', '{col}')", src,
-                f"{tbl}.{col} is a gc referent but the doctor check does "
-                f"not count it")
+        self.assertIn(
+            'BlobCommands.BLOB_REFERENTS', src,
+            'the doctor check must import the referent set, not '
+            'reimplement it')
+        inlined = [f"('{t}', '{c}')" for t, c in BlobCommands.BLOB_REFERENTS
+                   if f"('{t}', '{c}')" in src]
+        self.assertFalse(
+            inlined,
+            f"the doctor check spells referent pairs inline again "
+            f"({inlined}) — that is the second copy this test exists to "
+            f"prevent")
+
+    def test_doctor_and_gc_select_the_same_orphans(self):
+        """Behavioural version of the above, not just structural.
+
+        Importing the same list is necessary but not sufficient — the
+        two could still build different SQL from it. Compare the actual
+        orphan sets.
+        """
+        import re
+
+        from cli.commands.blob import BlobCommands
+        from cli.commands.entity import EntityCommands
+
+        db = os.environ.get('TEMPLEDB_REAL_DB') or str(
+            Path.home() / '.local/share/templedb/templedb.sqlite')
+        if not Path(db).exists():
+            self.skipTest(f'no populated database at {db}')
+
+        src = inspect_source = __import__('inspect').getsource(
+            EntityCommands._check_blob_orphans_within_budget)
+        self.assertIn('NOT EXISTS', src, 'check no longer an anti-join?')
+
+        conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+        try:
+            if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='content_blobs'").fetchone():
+                self.skipTest('no content_blobs table')
+            present = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            clauses = " AND ".join(
+                f"NOT EXISTS (SELECT 1 FROM {t} WHERE {t}.{c} = "
+                f"cb.hash_sha256)"
+                for t, c in BlobCommands.BLOB_REFERENTS if t in present)
+            by_antijoin = {r[0] for r in conn.execute(
+                f"SELECT cb.hash_sha256 FROM content_blobs cb "
+                f"WHERE {clauses}")}
+
+            has_view = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='view' "
+                "AND name='blob_liveness'").fetchone()
+            if not has_view:
+                self.skipTest('blob_liveness view not present '
+                              '(migration 151)')
+            by_view = {r[0] for r in conn.execute(
+                'SELECT hash_sha256 FROM blob_liveness WHERE is_orphan = 1')}
+        finally:
+            conn.close()
+
+        self.assertEqual(
+            by_antijoin, by_view,
+            f"the anti-join and blob_liveness disagree on which blobs are "
+            f"orphans: {len(by_antijoin ^ by_view)} differ")
 
 
 if __name__ == '__main__':

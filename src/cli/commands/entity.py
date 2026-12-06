@@ -4091,22 +4091,21 @@ WantedBy=timers.target
 
         Deliberately recomputed by anti-join rather than read from
         reference_count: the counter only knows about file_contents,
-        and six other tables pin a hash. Keep this list in step with
-        BlobCommands.BLOB_REFERENTS -- tests/test_blob_gc.py asserts
-        both against the live schema.
+        and sixteen other columns pin a hash.
+
+        The referent set is IMPORTED from BlobCommands rather than
+        re-spelled here. It used to be a second copy of the list, kept
+        honest by tests/test_blob_gc.py::test_doctor_check_agrees_with_gc
+        -- which earned its keep on 2026-12-06 by catching this check
+        still counting nine referents after the collector grew to
+        seventeen. A check that under-counts referents reports a budget
+        the gc cannot reclaim; one that over-counts stays green over
+        content the gc is about to delete. Importing removes the
+        failure mode instead of testing for it.
         """
         from db_utils import query_one, query_all
-        referents = [
-            ('file_contents', 'content_hash'),
-            ('vcs_file_states', 'content_hash'),
-            ('vcs_file_states', 'old_content_hash'),
-            ('vcs_working_state', 'content_hash'),
-            ('checkout_snapshots', 'content_hash'),
-            ('edit_intents', 'new_content_hash'),
-            ('sync_cache', 'content_hash'),
-            ('deployment_snapshots', 'content_hash'),
-            ('code_symbols', 'content_hash'),
-        ]
+        from cli.commands.blob import BlobCommands
+        referents = BlobCommands.BLOB_REFERENTS
         present = {r['name'] for r in query_all(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         clauses = " AND ".join(

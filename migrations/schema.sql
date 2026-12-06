@@ -2785,6 +2785,134 @@ SELECT p.slug                 AS project_slug,
 CREATE INDEX IF NOT EXISTS idx_vcs_file_states_path
     ON vcs_file_states (file_path);
 
+-- Blob liveness as a relation. See
+-- migrations/151_blob_liveness.sql for why reference_count cannot
+-- answer this (it counts file_contents only, so 5,067 of 7,517
+-- blobs read as unreferenced while only 127 truly are) and for the
+-- eight referencing columns the gc could not see before 2026-12-06.
+--
+-- blob_references must stay equal to BlobCommands.BLOB_REFERENTS;
+-- tests/test_blob_gc.py pins them together.
+
+-- Column names are declared on the view rather than aliased in the
+-- first SELECT, so that EVERY branch has the identical shape
+-- `SELECT <col>, '<table>', '<column>'`. That makes the view's own SQL
+-- text machine-readable: tests/test_blob_gc.py extracts the
+-- (table, column) pairs from sqlite_master with one regex and asserts
+-- they equal BlobCommands.BLOB_REFERENTS. Reading the pairs out of the
+-- view's *rows* instead would silently miss any referent whose table
+-- is currently empty -- which is exactly vcs_merge_files, the referent
+-- this work exists to protect.
+CREATE VIEW IF NOT EXISTS blob_references (hash_sha256, source_table, source_column) AS
+    SELECT content_hash, 'file_contents', 'content_hash'
+      FROM file_contents            WHERE content_hash IS NOT NULL
+UNION ALL
+    SELECT content_hash, 'vcs_file_states', 'content_hash'
+      FROM vcs_file_states          WHERE content_hash IS NOT NULL
+UNION ALL
+    SELECT old_content_hash, 'vcs_file_states', 'old_content_hash'
+      FROM vcs_file_states          WHERE old_content_hash IS NOT NULL
+UNION ALL
+    SELECT content_hash, 'vcs_working_state', 'content_hash'
+      FROM vcs_working_state        WHERE content_hash IS NOT NULL
+UNION ALL
+    SELECT content_hash, 'checkout_snapshots', 'content_hash'
+      FROM checkout_snapshots       WHERE content_hash IS NOT NULL
+UNION ALL
+    SELECT new_content_hash, 'edit_intents', 'new_content_hash'
+      FROM edit_intents             WHERE new_content_hash IS NOT NULL
+UNION ALL
+    SELECT content_hash, 'sync_cache', 'content_hash'
+      FROM sync_cache               WHERE content_hash IS NOT NULL
+UNION ALL
+    SELECT content_hash, 'deployment_snapshots', 'content_hash'
+      FROM deployment_snapshots     WHERE content_hash IS NOT NULL
+UNION ALL
+    SELECT content_hash, 'code_symbols', 'content_hash'
+      FROM code_symbols             WHERE content_hash IS NOT NULL
+UNION ALL
+    -- Polymorphic: a vcs_commit stage stores a commit hash here, a
+    -- file-set stage stores a content hash. Included because
+    -- over-sparing a blob is harmless and under-sparing is not, and
+    -- because migration 104 exists so a chain can be followed by hash.
+    SELECT input_hash, 'deploy_stage_runs', 'input_hash'
+      FROM deploy_stage_runs        WHERE input_hash IS NOT NULL
+UNION ALL
+    SELECT output_hash, 'deploy_stage_runs', 'output_hash'
+      FROM deploy_stage_runs        WHERE output_hash IS NOT NULL
+UNION ALL
+    SELECT deps_hash, 'deployment_cache', 'deps_hash'
+      FROM deployment_cache         WHERE deps_hash IS NOT NULL
+UNION ALL
+    SELECT files_hash, 'deployment_cache', 'files_hash'
+      FROM deployment_cache         WHERE files_hash IS NOT NULL
+UNION ALL
+    SELECT flake_lock_hash, 'nix_flake_metadata', 'flake_lock_hash'
+      FROM nix_flake_metadata       WHERE flake_lock_hash IS NOT NULL
+UNION ALL
+    -- The three sides of a conflict. Empty until the conflict-episode
+    -- work writes them, and a base_hash is frequently an UNCOMMITTED
+    -- materialise-point blob -- nothing else references it, so the age
+    -- gate would collect it a week later.
+    SELECT base_hash, 'vcs_merge_files', 'base_hash'
+      FROM vcs_merge_files          WHERE base_hash IS NOT NULL
+UNION ALL
+    SELECT ours_hash, 'vcs_merge_files', 'ours_hash'
+      FROM vcs_merge_files          WHERE ours_hash IS NOT NULL
+UNION ALL
+    SELECT theirs_hash, 'vcs_merge_files', 'theirs_hash'
+      FROM vcs_merge_files          WHERE theirs_hash IS NOT NULL;
+
+-- One row per blob, with the answer `reference_count` only looks like
+-- it gives. `is_orphan = 1` is the gc's deletion candidate set, modulo
+-- its age gate.
+--
+-- `refcount_disagrees` is the trap made visible: the blob is not the
+-- current content of any file (so reference_count is 0) but something
+-- else still points at it. 4,499+ rows today. Anyone who writes
+-- `DELETE FROM content_blobs WHERE reference_count = 0` is deleting
+-- exactly these.
+CREATE VIEW IF NOT EXISTS blob_liveness AS
+SELECT cb.hash_sha256                      AS hash_sha256,
+       cb.file_size_bytes                  AS file_size_bytes,
+       cb.content_type                     AS content_type,
+       cb.created_at                       AS created_at,
+       cb.reference_count                  AS file_contents_refcount,
+       COALESCE(r.n, 0)                    AS reference_rows,
+       COALESCE(r.tables, '')              AS referenced_by,
+       CASE WHEN COALESCE(r.n, 0) = 0 THEN 1 ELSE 0 END AS is_orphan,
+       CASE WHEN cb.reference_count = 0 AND COALESCE(r.n, 0) > 0
+            THEN 1 ELSE 0 END              AS refcount_disagrees
+  FROM content_blobs cb
+  LEFT JOIN (
+        SELECT hash_sha256,
+               COUNT(*) AS n,
+               GROUP_CONCAT(DISTINCT source_table) AS tables
+          FROM blob_references
+         GROUP BY hash_sha256
+  ) r ON r.hash_sha256 = cb.hash_sha256;
+
+-- The indexes that make blob_references cheap enough to be a view
+-- rather than a report. checkout_snapshots alone contributes 178,334
+-- rows, so without one the grouped subquery above scans it in full on
+-- every lookup.
+--
+-- Only the columns with no usable index already: file_contents and
+-- vcs_working_state reach content_hash via their own keys, and
+-- vcs_merge_files is tiny.
+CREATE INDEX IF NOT EXISTS idx_checkout_snapshots_content_hash
+    ON checkout_snapshots (content_hash);
+CREATE INDEX IF NOT EXISTS idx_vcs_file_states_content_hash
+    ON vcs_file_states (content_hash);
+CREATE INDEX IF NOT EXISTS idx_vcs_file_states_old_content_hash
+    ON vcs_file_states (old_content_hash);
+CREATE INDEX IF NOT EXISTS idx_edit_intents_new_content_hash
+    ON edit_intents (new_content_hash);
+CREATE INDEX IF NOT EXISTS idx_deploy_stage_runs_input_hash
+    ON deploy_stage_runs (input_hash);
+CREATE INDEX IF NOT EXISTS idx_deploy_stage_runs_output_hash
+    ON deploy_stage_runs (output_hash);
+
 CREATE VIEW IF NOT EXISTS compound_values_view AS
 SELECT
     id,
