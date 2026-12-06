@@ -441,7 +441,27 @@ class VCSCommands(Command):
                 unstage_all=unstage_all
             )
 
+            # And clear any conflict markers in the same breath, which
+            # is what `vcs merge-abandon` has always said this command
+            # does. It did not: unstage_files matches on
+            # staged_by_session_id and a conflicted merge writes that
+            # column NULL, so every reset of a conflicted file was a
+            # no-op that printed a success line. See
+            # VCSService.clear_conflicts.
+            cleared = self.service.clear_conflicts(
+                project_slug=project['slug'],
+                file_patterns=file_patterns,
+                clear_all=unstage_all
+            )
+
             print(f"✓ Unstaged {count} file(s)")
+            if cleared:
+                print(f"✓ Cleared conflict markers on {len(cleared)} file(s) "
+                      f"— kept the content the database holds:")
+                for path in cleared[:10]:
+                    print(f"    {path}")
+                if len(cleared) > 10:
+                    print(f"    ... and {len(cleared) - 10} more")
             return 0
 
         except ResourceNotFoundError as e:
@@ -717,10 +737,16 @@ class VCSCommands(Command):
         Exit code follows git: non-zero when nothing was committed,
         including when there was simply nothing to commit. In-process
         callers that need to tell those apart read `last_outcome`
-        afterwards — 'committed', 'nothing-to-commit', or 'error'.
-        publish needs that distinction because it gates the mirror push
-        on this result, and a no-op commit is not a reason to withhold a
-        push: nothing went unrecorded.
+        afterwards — 'committed', 'nothing-to-commit', 'conflicts', or
+        'error'. publish needs that distinction because it gates the
+        mirror push on this result, and a no-op commit is not a reason
+        to withhold a push: nothing went unrecorded.
+
+        'conflicts' is the one outcome where continuing is wrong rather
+        than merely unrecorded: materialize reads the DB, so the marker
+        text would reach the checkout and the public mirror with or
+        without a commit row. publish therefore refuses before its
+        first step rather than relying on this result.
         """
         # Reset first: publish calls this twice (it retries after
         # provisioning an edit workspace), and a stale value from the
@@ -759,6 +785,31 @@ class VCSCommands(Command):
             logger.info(f"  List branches: templedb vcs branch {project['slug']}")
             logger.info(f"  Create one:    templedb vcs branch {project['slug']} main")
             return 1
+
+        # The conflict gate. A conflicted merge sets its rows aside in
+        # vcs_working_state with state='conflict' and the marker text as
+        # their content, and until now nothing stopped that text from
+        # entering a commit: staging filtered on `state != 'unmodified'`,
+        # which 'conflict' passes, and this path filters on session, not
+        # state. Both halves are now closed — see
+        # VCSService.stage_files.
+        #
+        # Checked before the stage run opens, so a refusal leaves no
+        # deploy_stage_runs row to explain. Nothing was attempted.
+        #
+        # Branch-wide, not session-scoped, deliberately: a conflict is a
+        # property of the branch's working set, and the session that
+        # merged is routinely not the session that commits next.
+        if not getattr(args, 'allow_conflicts', False):
+            from services.vcs_service import format_conflict_refusal
+            conflicted = self.service.unresolved_conflicts(
+                project['id'], branch['id'])
+            if conflicted:
+                for line in format_conflict_refusal(
+                        project['slug'], conflicted):
+                    logger.error(line)
+                self.last_outcome = 'conflicts'
+                return 1
 
         session = self.service.get_current_session()
         sid = session['id']
@@ -1244,6 +1295,7 @@ class VCSCommands(Command):
                 "staged_by_others": status.get('staged_by_others', []),
                 "modified": status.get('modified', []),
                 "untracked": status.get('untracked', []),
+                "conflicts": status.get('conflicts', []),
                 "pending_session_commits": status.get('pending_session_commits', 0),
                 # `staged_by_others` counts. It was left out, and the
                 # consequence was not a cosmetic one: `_human` prints
@@ -1258,9 +1310,16 @@ class VCSCommands(Command):
                 # Reproduced on `regr-test`: one file, `state=modified`,
                 # `staged_by_session_id=1196` from an ended session.
                 # Every later session got "No changes" and no listing.
+                # `conflicts` counts too, for the same reason
+                # `staged_by_others` does: `_human` returns early on
+                # clean, so a block below it is unreachable in exactly
+                # the case it exists for. A project whose only pending
+                # state is a conflict would read as "No changes" and
+                # then refuse to commit.
                 "clean": not (status.get('staged') or status.get('modified')
                               or status.get('untracked')
-                              or status.get('staged_by_others')),
+                              or status.get('staged_by_others')
+                              or status.get('conflicts')),
                 "checkout": checkout_info,
                 "all_sessions_view": grouped,
                 "active_merges": self._active_merges(project['id']),
@@ -1337,6 +1396,15 @@ class VCSCommands(Command):
                               f"{g['author']}:")
                         for f in g['files']:
                             print(f"  staged    {f}")
+                    # Also in the --all view, which returns before the
+                    # single-session blocks below. A conflict belongs to
+                    # the branch rather than to any session, so it is if
+                    # anything more relevant here.
+                    if d.get('conflicts'):
+                        print("\nUnmerged paths (commit is blocked for "
+                              "every session):")
+                        for f in d['conflicts']:
+                            print(f"  conflict  {f}")
                     if d['modified']:
                         print("\nChanges not staged for commit:")
                         for f in d['modified']:
@@ -1351,6 +1419,17 @@ class VCSCommands(Command):
                 if d['clean']:
                     print("No changes")
                     return
+                # First, and before the staged list: while one of these
+                # exists nothing can be committed, so it is the only
+                # thing on this screen the reader can act on.
+                if d.get('conflicts'):
+                    print("\nUnmerged paths (commit is blocked):")
+                    for f in d['conflicts']:
+                        print(f"  conflict  {f}")
+                    print(f"  Settle them:    templedb vcs reset "
+                          f"{d['project']} --all")
+                    print(f"  (drops the markers, keeps the content the "
+                          f"database holds)")
                 if d['staged']:
                     print("\nChanges to be committed:")
                     for f in d['staged']:
@@ -3373,6 +3452,13 @@ def register(cli):
     # getting an error. Dropping the alias makes that mistake fail loudly
     # with "unrecognized arguments: -a". Removed 2026-10-08.
     commit_parser.add_argument('--author', help='Author name')
+    commit_parser.add_argument(
+        '--allow-conflicts', action='store_true',
+        help='Commit even though files still hold unsettled conflict '
+             'markers. Refused by default: that content is the marker '
+             'rendering a conflicted merge wrote, not either side, and '
+             'nobody chose it. `templedb vcs reset <slug> --all` drops the '
+             'markers and keeps what the database holds.')
     commit_parser.add_argument('--session', metavar='ID|NAME', help=session_help)
     cli.commands['vcs.commit'] = cmd.commit
 

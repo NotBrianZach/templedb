@@ -760,6 +760,12 @@ def register(cli):
              'default: that pattern almost always means the wrong directory '
              'was passed (e.g. the PARENT of a session workspace).',
     )
+    commit_parser.add_argument(
+        '--allow-conflicts', action='store_true',
+        help='Permit a commit while files still hold unsettled conflict '
+             'markers in the working state. Refused by default; '
+             '`templedb vcs reset <slug> --all` settles them.',
+    )
 
     # Metadata options
     commit_parser.add_argument('--interactive', '-i', action='store_true', help='Interactive mode for rich metadata')

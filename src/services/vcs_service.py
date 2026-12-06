@@ -16,6 +16,38 @@ from error_handler import ResourceNotFoundError, ValidationError
 
 
 
+def format_conflict_refusal(project_slug: str, paths: List[str]) -> List[str]:
+    """The lines every commit path prints when it refuses on conflicts.
+
+    Three paths reach a commit — `vcs commit -p`, the workspace diff
+    `templedb commit <dir>`, and `publish run` — and each has its own
+    renderer for everything else. Three near-identical conflict messages
+    is how two of them drift, and a refusal whose wording depends on
+    which command you reached it through is the kind of thing that gets
+    read as three different problems.
+
+    Returns lines rather than printing so each caller routes them
+    through whatever it already uses (logger.error, print, the JSON
+    emitter) without this function knowing about any of them.
+    """
+    lines = [
+        f"Refusing to commit: {len(paths)} file(s) are in conflict and "
+        f"nobody has settled them.",
+    ]
+    lines.extend(f"  CONFLICT  {p}" for p in paths[:10])
+    if len(paths) > 10:
+        lines.append(f"  ... and {len(paths) - 10} more")
+    lines.extend([
+        "  Their working-state content is conflict-marker text — "
+        "'<<<<<<< ours' and the rest — which is neither side's content.",
+        f"  Settle them:      templedb vcs reset {project_slug} --all",
+        "                    (drops the markers, keeps the content the "
+        "database already holds)",
+        "  Or commit them:   --allow-conflicts",
+    ])
+    return lines
+
+
 class VCSService(BaseService):
     """
     Service layer for version control operations.
@@ -1138,6 +1170,133 @@ class VCSService(BaseService):
         """, (new_hash, new_state, ws_row_id))
         return new_hash
 
+    def unresolved_conflicts(
+        self, project_id: int, branch_id: int
+    ) -> List[str]:
+        """Paths holding conflict markers that nobody has settled.
+
+        One query, three callers: the staging exclusion below and the
+        refusal in each of the two commit paths. Shared rather than
+        re-spelled because the two halves disagreeing about what counts
+        as unresolved is the failure mode that makes a gate worse than
+        no gate — `vcs add --all` reporting a staged count the commit
+        then refuses.
+
+        Ordered by path so the message a caller prints is stable across
+        invocations; a conflict list that reshuffles reads as changing
+        when it has not.
+        """
+        rows = self.vcs_repo.query_all("""
+            SELECT pf.file_path
+              FROM vcs_working_state ws
+              JOIN project_files pf ON ws.file_id = pf.id
+             WHERE ws.project_id = ? AND ws.branch_id = ?
+               AND ws.state = 'conflict'
+             ORDER BY pf.file_path
+        """, (project_id, branch_id))
+        return [r['file_path'] for r in rows]
+
+    def _warn_conflicts_not_staged(
+        self, project_slug: str, paths: List[str]
+    ) -> None:
+        """Say which files were held back, and how to get out of it."""
+        self.logger.warning(
+            "Not staging %d file(s) in conflict — their working-state "
+            "content is conflict-marker text, not either side's content:",
+            len(paths))
+        for p in paths[:10]:
+            self.logger.warning("  CONFLICT  %s", p)
+        if len(paths) > 10:
+            self.logger.warning("  ... and %d more", len(paths) - 10)
+        self.logger.info(
+            "  Settle them with `templedb vcs reset %s --all`, which drops "
+            "the markers and keeps the content the database already holds. "
+            "`vcs commit --allow-conflicts` is the way to commit the marker "
+            "text itself; there is deliberately no way to stage it.",
+            project_slug)
+
+    def clear_conflicts(
+        self,
+        project_slug: str,
+        file_patterns: Optional[List[str]] = None,
+        clear_all: bool = False,
+    ) -> List[str]:
+        """Drop conflict markers back to an ordinary pending change.
+
+        `vcs merge-abandon` has told people since 2026-10-16 that
+        "conflict markers in the working state are NOT reverted —
+        `templedb vcs reset` is the tool for that", and that was not
+        true: unstage_files matches on staged_by_session_id, and a
+        conflicted merge writes its row with staged_by_session_id NULL,
+        so reset matched nothing and the markers stayed forever. Nothing
+        else cleared them either — _settle_unchanged_rows only considers
+        state='modified', and _refresh_ws_row_from_disk only ever writes
+        'deleted'.
+
+        That was survivable while a conflict row was inert. It stops
+        being survivable the moment the commit path refuses while one
+        exists: a gate with no in-band way out is a brick, and the way
+        out has to be a command that already exists rather than one
+        waiting on the per-file resolution surface.
+
+        Degenerate `--take ours`. The marker text is nobody's content;
+        file_contents still holds ours untouched, because a conflicted
+        merge writes no merged content anywhere. So dropping the markers
+        and pointing the row back at the current content is exactly
+        "keep ours" — the only resolution expressible before
+        vcs_merge_files.disposition gets a command to write it.
+
+        Returns the paths cleared.
+        """
+        project = self.get_project(project_slug)
+        branch = self.get_current_branch(project['id'])
+        if not branch:
+            raise ResourceNotFoundError("No branch found")
+
+        params: List[Any] = [project['id'], branch['id']]
+        path_filter = ""
+        if not clear_all:
+            if not file_patterns:
+                return []
+            placeholders = ",".join("?" for _ in file_patterns)
+            path_filter = f" AND pf.file_path IN ({placeholders})"
+            params.extend(file_patterns)
+
+        rows = self.vcs_repo.query_all(f"""
+            SELECT ws.id, pf.file_path
+              FROM vcs_working_state ws
+              JOIN project_files pf ON ws.file_id = pf.id
+             WHERE ws.project_id = ? AND ws.branch_id = ?
+               AND ws.state = 'conflict'{path_filter}
+             ORDER BY pf.file_path
+        """, tuple(params))
+        if not rows:
+            return []
+
+        for row in rows:
+            # content_blob as well as content_text: the merge only ever
+            # writes text, but a row that was a blob before the merge
+            # overwrote it would otherwise keep bytes that no longer
+            # correspond to the hash this sets.
+            self.vcs_repo.execute("""
+                UPDATE vcs_working_state
+                   SET state = 'modified',
+                       content_text = NULL,
+                       content_blob = NULL,
+                       content_hash = (
+                           SELECT fc.content_hash FROM file_contents fc
+                            WHERE fc.file_id = vcs_working_state.file_id
+                              AND fc.is_current = 1),
+                       last_modified = datetime('now')
+                 WHERE id = ?
+            """, (row['id'],))
+
+        # 'modified' is the honest intermediate: the row now holds the
+        # current content, which may or may not equal HEAD. Settling
+        # decides which, by the same predicate every other path uses.
+        self._settle_unchanged_rows(project['id'], branch['id'])
+        return [r['file_path'] for r in rows]
+
     def stage_files(
         self,
         project_slug: str,
@@ -1172,6 +1331,29 @@ class VCSService(BaseService):
         sid = session['id']
 
         if stage_all:
+            # Conflicts are excluded, deliberately. A 'conflict' row's
+            # content_text is the conflict-marker rendering that
+            # cli/commands/vcs.py writes after a conflicted merge — it
+            # is neither side's content, and nobody ever wrote it. With
+            # `state != 'unmodified'` as the only filter,
+            # `vcs add --all && vcs commit` was the two-command way to
+            # put `<<<<<<< ours` into history, and the sole thing in the
+            # way was that the merge sets staged_by_session_id NULL on
+            # that row, which this UPDATE then undid.
+            #
+            # Dolt's model is the other one: the merge lands, the
+            # conflicting rows are set aside, and nothing enters a
+            # commit until someone settles them. Excluding them here is
+            # the first half; the refusal in the two commit paths
+            # (cli/commands/vcs.py::commit, cli/commands/commit.py::
+            # commit) is the second. Both are needed — this one alone
+            # leaves the row unstaged but still committable by a path
+            # that stages some other way, and the gate alone leaves
+            # `vcs add --all` reporting a count that includes files it
+            # cannot commit.
+            unstageable = self.unresolved_conflicts(
+                project['id'], branch['id'])
+
             # Refresh every non-unmodified row from disk first, so
             # staged content matches what's actually on disk right
             # now — not what the last scanner pass recorded.
@@ -1181,6 +1363,7 @@ class VCSService(BaseService):
                   JOIN project_files pf ON ws.file_id = pf.id
                  WHERE ws.project_id = ? AND ws.branch_id = ?
                    AND ws.state != 'unmodified'
+                   AND ws.state != 'conflict'
             """, (project['id'], branch['id']))
             for c in candidates:
                 self._refresh_ws_row_from_disk(
@@ -1190,8 +1373,13 @@ class VCSService(BaseService):
             self.vcs_repo.execute("""
                 UPDATE vcs_working_state
                 SET staged_by_session_id = ?
-                WHERE project_id = ? AND branch_id = ? AND state != 'unmodified'
+                WHERE project_id = ? AND branch_id = ?
+                  AND state != 'unmodified'
+                  AND state != 'conflict'
             """, (sid, project['id'], branch['id']))
+
+            if unstageable:
+                self._warn_conflicts_not_staged(project_slug, unstageable)
 
             result = self.vcs_repo.query_one("""
                 SELECT COUNT(*) as count FROM vcs_working_state
@@ -1208,9 +1396,10 @@ class VCSService(BaseService):
             # root-level README.md would sweep in every docs/README.md,
             # assets/README.md, etc.
             count = 0
+            skipped = []
             for pattern in file_patterns:
                 files = self.vcs_repo.query_all("""
-                    SELECT ws.id, pf.file_path
+                    SELECT ws.id, ws.state, pf.file_path
                     FROM vcs_working_state ws
                     JOIN project_files pf ON ws.file_id = pf.id
                     WHERE ws.project_id = ? AND ws.branch_id = ?
@@ -1218,6 +1407,15 @@ class VCSService(BaseService):
                 """, (project['id'], branch['id'], pattern))
 
                 for file in files:
+                    # Named explicitly and still refused. Naming the
+                    # path does not make marker text committable, and
+                    # the alternative — honour the explicit request —
+                    # would mean the gate in the commit path then
+                    # refuses whatever this just staged, which is a
+                    # worse interface than refusing here and saying so.
+                    if file['state'] == 'conflict':
+                        skipped.append(file['file_path'])
+                        continue
                     self._refresh_ws_row_from_disk(
                         file['id'], project, file['file_path']
                     )
@@ -1227,6 +1425,9 @@ class VCSService(BaseService):
                         WHERE id = ?
                     """, (sid, file['id']))
                     count += 1
+
+            if skipped:
+                self._warn_conflicts_not_staged(project_slug, skipped)
 
             return count
 
@@ -1478,6 +1679,15 @@ class VCSService(BaseService):
                     if f['staged_by_session_id'] is None
                     and f['state'] == 'modified']
         untracked = [f['file_path'] for f in working_state if f['state'] == 'added']
+        # Conflicts were in none of the three buckets above — `modified`
+        # tests state == 'modified' and `untracked` tests 'added' — so a
+        # conflicted file was simply absent from `vcs status`, and with
+        # nothing else staged the command printed "No changes". That was
+        # survivable while a conflict row was inert; now that the commit
+        # paths refuse on one, a refusal naming a file that status does
+        # not mention is undiagnosable.
+        conflicts = [f['file_path'] for f in working_state
+                     if f['state'] == 'conflict']
 
         # Count of this session's unpublished commits on the current
         # branch (rows in vcs_commits with session_id = sid, branch_id
@@ -1499,5 +1709,6 @@ class VCSService(BaseService):
             'staged_by_others': staged_by_others,
             'modified': modified,
             'untracked': untracked,
+            'conflicts': conflicts,
             'pending_session_commits': pending_session_commits,
         }

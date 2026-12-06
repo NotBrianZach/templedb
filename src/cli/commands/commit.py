@@ -218,6 +218,30 @@ class CommitCommand:
                 logger.error(f"Project '{project_slug}' not found")
                 return 1
 
+            # The conflict gate, the sibling of the one in
+            # cli/commands/vcs.py::commit. Both commit paths need it:
+            # this one does not read vcs_working_state.state at all — it
+            # diffs the workspace against the DB — so a conflicted merge
+            # whose marker text is sitting in the working set is
+            # completely invisible here, and the commit it writes is a
+            # commit that silently excludes the conflicted file while
+            # recording everything else as settled.
+            #
+            # Before the scan, not after: the scan is the expensive part
+            # and its result cannot change the answer.
+            if not getattr(args, 'allow_conflicts', False):
+                from services.vcs_service import format_conflict_refusal
+                svc = self._get_service_context().get_vcs_service()
+                branch = svc.get_current_branch(project['id'])
+                if branch:
+                    conflicted = svc.unresolved_conflicts(
+                        project['id'], branch['id'])
+                    if conflicted:
+                        for line in format_conflict_refusal(
+                                project_slug, conflicted):
+                            logger.error(line)
+                        return 1
+
             # Initialize scanner for this workspace
             self.scanner = FileScanner(workspace_dir)
 

@@ -56,6 +56,31 @@ class PublishCommands(Command):
             print(f"Project '{project_slug}' not found", file=sys.stderr)
             return 1
 
+        # The conflict gate, and the one place it has to be fatal
+        # up-front rather than a failed step. Every other failure here
+        # is survivable because materialize reads the DB and the DB
+        # holds the right content — but conflict-marker text IS what the
+        # DB holds for a conflicted row, so continuing past a refused
+        # commit would write '<<<<<<< ours' into the checkout and push
+        # it to the public mirror. The `failures.append` branch at step
+        # 1 deliberately continues; this refusal is therefore ahead of
+        # step 1, not inside it.
+        if not getattr(args, 'allow_conflicts', False):
+            from services.context import ServiceContext
+            from services.vcs_service import format_conflict_refusal
+            svc = ServiceContext().get_vcs_service()
+            branch = svc.get_current_branch(proj["id"])
+            if branch:
+                conflicted = svc.unresolved_conflicts(
+                    proj["id"], branch["id"])
+                if conflicted:
+                    for line in format_conflict_refusal(
+                            project_slug, conflicted):
+                        print(line, file=sys.stderr)
+                    print("  Nothing was committed, materialized or pushed.",
+                          file=sys.stderr)
+                    return 1
+
         print(f"Publishing {project_slug}...")
 
         # Non-fatal step failures accumulate here and set the exit code
@@ -721,6 +746,13 @@ def register(cli):
                             'checkout (git://localhost:9419/NAME). Repeatable. '
                             'Runs before the publish commit so the pin lands '
                             'in the same commit as any other staged changes.')
+    run_p.add_argument('--allow-conflicts', action='store_true',
+                       help='Publish even though files hold unsettled '
+                            'conflict markers. Refused by default, and this '
+                            'is the one refusal that is fatal up front: '
+                            'materialize reads the DB, so continuing would '
+                            'write "<<<<<<< ours" into the checkout and push '
+                            'it to the public mirror.')
     cli.commands['publish.run'] = cmd.publish
 
     # publish mirror-add

@@ -122,6 +122,15 @@ def _register_top_level_aliases():
              'build step can catch and that renders as invisible control '
              'characters. New files only warn.',
     )
+    commit_parser.add_argument(
+        '--allow-conflicts', action='store_true',
+        help='Permit a commit while files still hold unsettled conflict '
+             'markers in the working state. Refused by default: that text '
+             'is neither side of the merge, and this path cannot even see '
+             'it, so the commit it writes excludes the conflicted file '
+             'while recording everything else as settled. '
+             '`templedb vcs reset <slug> --all` settles them.',
+    )
     cli.commands['commit'] = commit_cmd.commit
 
     # templedb build <slug>  →  deploy nix build

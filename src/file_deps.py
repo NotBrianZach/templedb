@@ -173,12 +173,34 @@ def build_file_deps_for_project(project_slug: str) -> dict:
             target_path = resolve_import(f["file_path"], imp["target"], all_paths)
 
             if target_path and target_path in file_id_map:
+                # usage_context is the column's documented purpose --
+                # "Where/how this dependency is used" -- and this writer
+                # is the one that has the answer: the specifier exactly
+                # as written plus the line it sits on. Omitting it is
+                # what made no_new_unmaintained_columns report the
+                # column all-NULL across 576 rows while the OTHER writer
+                # (src/importer/__init__.py) computes a value for every
+                # row it inserts. Migration 148 went looking for the
+                # missing write and concluded the importer was the only
+                # production writer, because `INSERT INTO
+                # file_dependencies` does not match the `INSERT OR
+                # IGNORE` below.
+                #
+                # Same `module: ` prefix as the importer so a reader
+                # does not have to know which path produced the row.
+                # UNIQUE(parent, dependency, type) plus OR IGNORE means
+                # the FIRST import of a given target wins, so this
+                # records the first occurrence, not every one.
+                usage_context = (
+                    f"module: {imp['target']} (line {imp['line']})")
                 try:
                     conn.execute("""
                         INSERT OR IGNORE INTO file_dependencies
-                        (parent_file_id, dependency_file_id, dependency_type)
-                        VALUES (?, ?, ?)
-                    """, (f["id"], file_id_map[target_path], imp["type"]))
+                        (parent_file_id, dependency_file_id,
+                         dependency_type, usage_context)
+                        VALUES (?, ?, ?, ?)
+                    """, (f["id"], file_id_map[target_path],
+                          imp["type"], usage_context))
                     resolved += 1
                 except Exception:
                     pass
