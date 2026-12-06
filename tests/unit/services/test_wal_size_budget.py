@@ -77,7 +77,8 @@ def test_check_does_not_checkpoint_the_database():
 
     A checkpoint here would drain the WAL and then report healthy --
     self-defeating on exactly the condition it exists to catch. Assert
-    the property directly: no sqlite connection is opened at all.
+    the property directly: the check opens no connection to the database
+    it is measuring.
     """
     import sqlite3
 
@@ -102,6 +103,33 @@ def test_check_does_not_checkpoint_the_database():
             issues = cmd._check_wal_within_size_budget()
 
         assert len(issues) == 1, "should still have reported the 9 GB"
-        assert opened == [], f"opened a connection: {opened}"
+
+        # Scoped to the database under test rather than asserting
+        # `opened == []`.
+        #
+        # `sqlite3.connect` is patched process-globally, so the raw list
+        # catches every connection anything in this interpreter opens
+        # inside the `with` block -- and something routinely does. A test
+        # under tests/agent/ leaves agent.service's `_ask_poll_loop`
+        # running; it is a daemon thread that never exits and which
+        # opens and closes a connection per poll boundary BY DESIGN (see
+        # the comment there about bounding a WAL read snapshot). One of
+        # its ticks landing inside this block failed the assertion with
+        # `templedb-agent-tests-*.sqlite` -- a path this test has
+        # nothing to do with.
+        #
+        # Pre-existing, and NOT a parallelism bug: tests/agent sorts
+        # before tests/unit, so that thread is already polling during
+        # this test in a serial run. Measured 2026-12-06 -- 1 failure in
+        # 20 serial reps, and 2 in 6 under `-n 8`, which only widens the
+        # window by changing timing. The suite's clean baseline was
+        # luck.
+        #
+        # The property that actually matters is preserved: a connection
+        # to THIS database is the only one that could checkpoint it, and
+        # the -wal size assertion below independently proves none did.
+        ours = [p for p in opened if p == str(db)]
+        assert ours == [], f"opened the database under test: {ours}"
+
         assert os.path.getsize(f"{db}-wal") == 9 * GB, \
             "the -wal was modified by a read-only check"

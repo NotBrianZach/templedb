@@ -111,14 +111,24 @@ Test configuration is in `pytest.ini` at the project root:
 
 ## Installation
 
-```bash
-# Minimum requirements
-pip install pytest
+Use the flake devShell — it already has pytest, pytest-timeout and
+pytest-xdist, and it is the only thing that pins the versions the suite
+is validated against:
 
-# Recommended plugins
-pip install pytest-cov      # Coverage reports
-pip install pytest-xdist    # Parallel execution (-n auto)
-pip install pytest-timeout  # Test timeouts
+```bash
+nix develop            # then: pytest tests/
+```
+
+There is no `pip install` step and improvising one is a trap. A
+hand-rolled `nix-shell -p 'python3.withPackages(...)'` resolves a
+*different pytest* than the devShell pins (9.0.3 vs 9.1.1 on
+2026-12-06), so the suite gets validated against a runner the project
+does not specify — and each distinct ad-hoc package set builds its own
+env derivation, where a warm `nix develop` is 4s.
+
+```bash
+# Optional, not in the devShell:
+pytest-cov    # coverage reports
 ```
 
 ## Coverage Reports
@@ -134,9 +144,33 @@ open htmlcov/index.html
 ## Parallel Execution
 
 ```bash
-# Run tests in parallel (requires pytest-xdist)
-pytest -n auto
+pytest -n auto          # or -n 8
 ```
+
+Measured 2026-12-06 on 8 cores: **120s serial → ~40s at `-n 8`**, with
+identical counts (1454 passed / 2 skipped / 1 xfailed). It needs no
+fixture changes — both `tests/conftest.py` and `tests/agent/conftest.py`
+`mkstemp` their database at module import, so each worker process gets
+its own, and pytest's `tmp_path` is already worker-scoped.
+
+Opt-in on purpose, not a default in `pytest.ini`: xdist interleaves
+output and disables `-x` and `pdb`, which is the wrong trade when you
+are chasing one failure rather than running the whole suite. (Note also
+that the commented `addopts` lines in `pytest.ini` must not simply be
+uncommented — an INI file has no array merge, so a second `addopts` key
+replaces the first and drops `--import-mode=importlib`. The comment
+there explains the damage.)
+
+**Parallelism is a flake detector.** Going parallel does not make tests
+racy, it widens windows that were already open. `-n 8` turned up
+`test_wal_size_budget.py::test_check_does_not_checkpoint_the_database`
+failing 2 runs in 6 — and the same test then reproduced **1 in 20 runs
+serially**. It patched `sqlite3.connect` process-globally and asserted
+that *nothing at all* opened a connection, while `agent.service`'s
+`_ask_poll_loop` daemon thread — left running by any test under
+`tests/agent/`, and opening a connection per poll tick by design — was
+still ticking. Fixed by scoping the assertion to the database under
+test. If a new test asserts on a process-global patch, expect the same.
 
 ## Debugging Tests
 

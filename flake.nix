@@ -400,6 +400,25 @@
               # env above is the runtime closure; a test dep belongs in it
               # only because this shell is also how the suite is run.
               pytest
+
+              # pytest-timeout and pytest-xdist, so the two flags the
+              # suite is actually run with resolve from this shell
+              # instead of from a hand-rolled `nix-shell -p`.
+              #
+              # Measured 2026-12-06: `-n 8` takes the suite from 120s to
+              # ~40s on 8 cores with identical counts (1454/2/1), and
+              # needs no conftest change -- both conftests already
+              # mkstemp their DB at module import, which gives each
+              # worker its own, and pytest's tmp_path is worker-scoped.
+              #
+              # The reason to DECLARE them rather than keep improvising:
+              # an ad-hoc shell resolves a different pytest (9.0.3) than
+              # this one pins (9.1.1), so the suite was being validated
+              # against a runner the project does not specify. Each new
+              # ad-hoc package set also builds its own env derivation,
+              # where a warm `nix develop` here is 4s.
+              pytest-timeout
+              pytest-xdist
             ]))
           ];
           shellHook = ''
