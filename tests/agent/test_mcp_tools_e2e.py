@@ -57,6 +57,7 @@ class TestMCPToolsRegistration(unittest.TestCase):
                      "templedb_agent_question_answered",
                      "templedb_agent_section_write",
                      "templedb_agent_search_sections",
+                     "templedb_agent_suggest_next_prompts",
                      "templedb_ask_user",
                      "templedb_message_user"):
             self.assertIn(name, srv.tools,
@@ -68,6 +69,43 @@ class TestMCPToolsRegistration(unittest.TestCase):
         for name in srv.tools:
             self.assertIn(name, defs,
                           f"{name} in .tools but missing from get_tool_definitions()")
+
+    def test_every_tool_the_system_prompt_names_is_advertised(self):
+        """The general form of the bug this file was written for.
+
+        The list above is hand-maintained, so it only guards the tools
+        somebody remembered to add — and
+        templedb_agent_suggest_next_prompts was missing from it until
+        2026-12-05, which is precisely the tool whose docstring records
+        having "lived only in the dead templedb_launcher.py", so the
+        prompt told Claude to call something the server never
+        advertised.
+
+        This derives the list instead: every mcp__templedb__* name
+        mentioned in the attended system prompt must be reachable. A
+        prompt that names a tool the server does not serve produces a
+        silent no-op, which is the hardest kind of breakage to notice
+        because the agent reports success.
+        """
+        import re
+        from agent.providers.claude_code import ClaudeCodeProvider
+
+        prompt = getattr(ClaudeCodeProvider, '_AGENT_SYSTEM_PROMPT', None)
+        self.assertIsInstance(
+            prompt, str,
+            "_AGENT_SYSTEM_PROMPT is gone or renamed — this test silently "
+            "stops guarding anything if that is allowed to pass")
+
+        named = set(re.findall(r'mcp__templedb__(\w+)', prompt))
+        self.assertTrue(named, "found no tool references to check")
+
+        srv = self._server()
+        for tool in sorted(named):
+            self.assertIn(
+                tool, srv.tools,
+                f"the system prompt tells Claude to call {tool}, but "
+                f"MCPServer does not serve it — the call will fail or "
+                f"silently do nothing")
 
 
 class TestMCPToolsWithoutSession(unittest.TestCase):
@@ -193,6 +231,115 @@ class TestMCPToolsWithSession(unittest.TestCase):
         payload = json.loads(r["content"][0]["text"])
         for h in payload["hits"]:
             self.assertEqual("findings", h["section"])
+
+
+class TestSuggestNextPrompts(unittest.TestCase):
+    """The 'Try next' block, which is per-exchange and persists nothing.
+
+    Written 2026-12-05, after the user asked why their templedb buffer
+    had no Try-next block when their woofs agent did. Cause: the
+    contract was "call once near the end of every assistant turn", and
+    a forgotten call is indistinguishable from a deliberate skip, so
+    two turns in a row silently had none. The contract is now "call
+    whenever the next step changes", which only works if repeating the
+    call is safe — hence the replace test below.
+
+    No section rows here on purpose: unlike every other agent tool this
+    one writes only a pending event, because a "Try next" block
+    restored on session reopen would point at work already done.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.db_path = setup_test_db()
+
+    @classmethod
+    def tearDownClass(cls):
+        teardown_test_db()
+
+    def setUp(self):
+        from agent.store import create_session
+        self.session_id = create_session('fake')['id']
+        os.environ["TEMPLEDB_AGENT_SESSION_ID"] = str(self.session_id)
+        from mcp_server import MCPServer
+        self.srv = MCPServer()
+
+    def tearDown(self):
+        os.environ.pop("TEMPLEDB_AGENT_SESSION_ID", None)
+
+    def _call(self, suggestions):
+        return self.srv.tools["templedb_agent_suggest_next_prompts"](
+            {"suggestions": suggestions})
+
+    def _suggestion_events(self):
+        from agent.store import undispatched_pending_events_for_session
+        return [e for e in undispatched_pending_events_for_session(
+            self.session_id)
+            if e["event_type"] == "agent.exchange.suggestions.write"]
+
+    def _payload(self, event):
+        raw = event.get("payload") or event.get("payload_json") or "{}"
+        return json.loads(raw) if isinstance(raw, str) else raw
+
+    def test_emits_the_exchange_event_with_the_suggestions(self):
+        r = self._call(["run the tests", "commit and publish"])
+        self.assertFalse(r.get("isError"))
+        events = self._suggestion_events()
+        self.assertEqual(1, len(events))
+        self.assertEqual(["run the tests", "commit and publish"],
+                         self._payload(events[0])["suggestions"])
+
+    def test_writes_no_section_rows(self):
+        """Deliberately not persisted — see the class docstring."""
+        from agent.store import get_sections
+        self._call(["a", "b"])
+        self.assertEqual({}, get_sections(self.session_id) or {})
+
+    def test_repeated_calls_are_allowed_within_one_turn(self):
+        """The whole basis of the new contract.
+
+        Emacs does a plist-put and re-renders, so call N supersedes call
+        N-1's block rather than stacking a second one. If calling twice
+        errored, "update as you proceed" would be impossible.
+        """
+        self.assertFalse(self._call(["first step"]).get("isError"))
+        self.assertFalse(self._call(["second step"]).get("isError"))
+        self.assertFalse(self._call(["third step"]).get("isError"))
+        payloads = [self._payload(e)["suggestions"]
+                    for e in self._suggestion_events()]
+        self.assertEqual([["first step"], ["second step"], ["third step"]],
+                         payloads,
+                         "each call must emit its own event, in order — "
+                         "Emacs decides that the last one wins")
+
+    def test_blank_and_non_string_entries_are_dropped(self):
+        r = self._call(["  keep me  ", "", "   ", 7, None, "also me"])
+        self.assertFalse(r.get("isError"))
+        self.assertEqual(["keep me", "also me"],
+                         self._payload(self._suggestion_events()[0])["suggestions"])
+
+    def test_capped_at_four(self):
+        self._call(["a", "b", "c", "d", "e", "f"])
+        self.assertEqual(
+            4, len(self._payload(self._suggestion_events()[0])["suggestions"]))
+
+    def test_nothing_usable_is_an_error_not_an_empty_block(self):
+        """An empty 'Try next' heading is worse than none."""
+        r = self._call(["", "   "])
+        self.assertTrue(r.get("isError"))
+        self.assertEqual([], self._suggestion_events())
+
+    def test_unattended_runs_are_told_not_to_call_it(self):
+        """Calling it more often must not mean calling it with nobody there.
+
+        The autonomous prompt forbids the tool because an unattended run
+        has no buffer to render into. Loosening the attended cadence
+        must not loosen that.
+        """
+        from agent.providers.claude_code import ClaudeCodeProvider
+        auto = ClaudeCodeProvider._AUTONOMOUS_SYSTEM_PROMPT
+        self.assertIn("suggest_next_prompts", auto)
+        self.assertIn("Do NOT use", auto)
 
 
 class TestPendingEventBackpressure(unittest.TestCase):

@@ -754,16 +754,28 @@ class MCPServer:
                 "name": "templedb_agent_suggest_next_prompts",
                 "description":
                     "Offer 2-4 short suggested follow-up prompts for the user, "
-                    "rendered as a clickable 'Try next' block at the end of the "
-                    "current exchange in the Emacs agent buffer. Each suggestion "
-                    "becomes a button that fills * Next Prompt on click. Call this "
-                    "ONCE near the end of every assistant turn, after you've "
-                    "finished your main reply — the suggestions should be concrete "
-                    "next steps the user is likely to want (e.g. 'run the tests', "
-                    "'commit and publish', 'show me the diff', 'look at the failing "
-                    "case'). Keep each suggestion short (<= 60 chars); it will "
-                    "replace the user's prompt when clicked. Do NOT offer "
-                    "suggestions that duplicate the user's last message.",
+                    "rendered as a clickable 'Try next' block on the current "
+                    "exchange in the Emacs agent buffer. Each suggestion becomes "
+                    "a button that fills * Next Prompt on click. "
+                    "Call this WHENEVER THE NEXT STEP CHANGES, not once at the "
+                    "end: every call replaces the block and re-renders, so on a "
+                    "long task the right cadence is one call per landed step "
+                    "(after a commit, after a test run goes green, after a "
+                    "sub-task finishes) plus one last call before you stop. The "
+                    "block is the user's live answer to 'where is this now' — "
+                    "during a run where you are otherwise silent for minutes at "
+                    "a time, it is the only thing telling them. End-of-turn-only "
+                    "was the previous contract and it had two failure modes: a "
+                    "forgotten call left no block at all, and a long run showed "
+                    "nothing until it was over. "
+                    "Suggestions should be concrete next steps the user is "
+                    "likely to want (e.g. 'run the tests', 'commit and publish', "
+                    "'show me the diff', 'look at the failing case'). Keep each "
+                    "short (<= 60 chars); it will replace the user's prompt when "
+                    "clicked. Do NOT offer suggestions that duplicate the user's "
+                    "last message, and do not re-offer a step you have since "
+                    "completed — superseding a stale block is most of why this "
+                    "is called more than once.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1764,6 +1776,21 @@ class MCPServer:
         session reopen would point at work already done. So it emits the
         event only — `agent.exchange.suggestions.write`, which Emacs
         attaches to the current exchange plist as :suggestions.
+
+        Idempotent and deliberately repeatable within one turn.
+        `templedb-agent--set-suggestions` does a `plist-put` and
+        re-renders, so call N replaces call N-1's block rather than
+        appending a second one — which is what lets the tool description
+        ask for a call per landed step instead of one at the end. Replace
+        rather than accumulate is the right default because the question
+        the block answers is "what is next *now*", and a trail of
+        superseded suggestions is a trail of buttons that do the wrong
+        thing.
+
+        The same non-persistence that makes a reopened session clean also
+        means nothing here can reconstruct the block after a crash. That
+        is intended: the next call is cheap, and an inferred block is
+        exactly the stale one.
 
         Lived only in the dead templedb_launcher.py until now, so the
         prompt in agent/providers/claude_code.py told Claude to call a

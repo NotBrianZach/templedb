@@ -163,13 +163,23 @@ class ClaudeCodeProvider(BaseProvider):
         "identified but aren't answering right now (* Open Questions). "
         "Use each only when it genuinely applies — don't manufacture entries "
         "just to fill sections. "
-        # Suggested next prompts — always at the end of the turn.
-        "Near the end of every assistant turn, after your main reply, call "
-        "mcp__templedb__templedb_agent_suggest_next_prompts once with 2–4 "
-        "short concrete follow-up prompts the user is likely to want next "
-        "(e.g. 'run the tests', 'commit and publish', 'show the diff'). "
+        # Suggested next prompts — kept current DURING the turn, not
+        # just stamped at the end of it. End-of-turn-only had two
+        # failure modes, both observed: a forgotten call left the
+        # exchange with no block at all (and the user asking why their
+        # other agent had one), and a long multi-step run showed nothing
+        # until every step was already done. Every call replaces the
+        # block and re-renders, so repeating it is free.
+        "Call mcp__templedb__templedb_agent_suggest_next_prompts with 2–4 "
+        "short concrete follow-up prompts (e.g. 'run the tests', 'commit "
+        "and publish', 'show the diff') whenever the next step changes: "
+        "after each landed step on a multi-step task — a commit, a green "
+        "test run, a finished sub-task — and again before you stop. On a "
+        "long run where you are otherwise silent for minutes, this block "
+        "is the only thing telling the user where things stand. "
         "Each suggestion should be ≤ 60 chars and will replace * Next Prompt "
-        "when the user clicks it. Skip this only when the run failed or the "
+        "when the user clicks it. Do not re-offer a step you have since "
+        "finished. Skip entirely only when the run failed or the "
         "user explicitly ended the thread. "
         # Self-kill footgun guard (incident 2026-09-13, session 282).
         "You are running inside a `templedb ai agent serve --stdio` "
