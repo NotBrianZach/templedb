@@ -2551,11 +2551,25 @@ CREATE TABLE IF NOT EXISTS vcs_merge_files (
     confidence      TEXT,
     decided_by      TEXT,          -- 'three-way' | 'strategy:ours' | agent id
 
+    -- What the workspace-diff conflict detector reports and previously
+    -- had nowhere to put. TEXT rather than INTEGER because the two
+    -- detection branches disagree on the type: version skew yields
+    -- integers (file_contents.version vs checkout_snapshots.version),
+    -- intent-ahead yields prose ("workspace (stale)", "DB (via intent
+    -- #2318)"). Every caller only prints it. See migration 152.
+    your_version    TEXT,
+    current_version TEXT,
+
     resolved_at     TEXT,
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
 
     UNIQUE(merge_id, file_path)
 );
+
+-- Partial, because "is anything still unresolved in this episode?" is
+-- the only question asked of it and resolved rows accumulate forever.
+CREATE INDEX IF NOT EXISTS vcs_merge_files_unresolved
+    ON vcs_merge_files (merge_id) WHERE resolved_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS vcs_merges (
     id                INTEGER PRIMARY KEY,
@@ -2604,7 +2618,24 @@ CREATE TABLE IF NOT EXISTS vcs_merges (
     started_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
     completed_at      TEXT,
-    outcome_note      TEXT
+    outcome_note      TEXT,
+
+    -- What kind of episode this is. A conflict is not only a branch
+    -- merge: 0 branch merges have ever happened here, while the
+    -- workspace-diff detector has fired across 2,300+ edit intents and
+    -- discarded every one. See migration 152.
+    --
+    --   branch_merge  `vcs merge` of one branch into another
+    --   intent_ahead  a `file set` wrote the file after this workspace
+    --                 was synced
+    --   version_skew  file_contents.version moved past the snapshot
+    --
+    -- On the episode rather than the file: one episode's files may
+    -- legitimately mix dispositions, but a file-set conflict and a
+    -- version skew are different episodes. For a non-merge episode
+    -- source_branch and target_branch are both the current branch,
+    -- which is true rather than a convenient lie.
+    kind              TEXT NOT NULL DEFAULT 'branch_merge'
 );
 
 CREATE TABLE IF NOT EXISTS vcs_session_heads (

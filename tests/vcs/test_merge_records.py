@@ -57,6 +57,127 @@ class TestMergeRecordSchema(unittest.TestCase):
             self.assertIn(d, sql)
 
 
+@pytest.mark.usefixtures("bootstrap_schema")
+class TestEpisodeKind(unittest.TestCase):
+    """vcs_merges has to host conflicts that are not branch merges.
+
+    Migration 152 / item D of the 2026-12-05 deep-dive. The §1.7
+    argument is to generalise this table rather than add the
+    `vcs_conflicts` the 2026-12-03 report proposed, because that table
+    already shipped here on 2026-10-16 -- same base/ours/theirs triple,
+    same resolution vocabulary, same episode lifecycle. All it assumed
+    was that the episode is a branch merge, and in this database that
+    is the case that has never once happened: 0 branch merges ever,
+    against 2,300+ edit intents whose conflict detection built a dict
+    list and threw it away.
+    """
+
+    def setUp(self):
+        from db_utils import query_one, query_all
+        self.query_one, self.query_all = query_one, query_all
+        if not query_one("SELECT name FROM sqlite_master "
+                         "WHERE name='vcs_merges'"):
+            self.skipTest("vcs_merges not in this schema")
+        if not query_one("SELECT 1 FROM pragma_table_info('vcs_merges') "
+                         "WHERE name='kind'"):
+            self.skipTest("migration 152 not applied to this schema")
+
+    def test_kind_defaults_to_branch_merge(self):
+        """Existing rows and existing writers must not change meaning.
+
+        Every row that predates 152 was a branch merge, and
+        `vcs merge` does not pass `kind`. A default of anything else --
+        or no default on a NOT NULL column -- would either relabel
+        history or break the one writer that exists.
+        """
+        from db_utils import execute
+        execute("INSERT INTO projects (slug, name) VALUES "
+                "('episode-kind-default', 'Episode Kind')")
+        pid = self.query_one("SELECT id FROM projects WHERE slug = "
+                             "'episode-kind-default'")['id']
+        execute("INSERT INTO vcs_merges (project_id, source_branch, "
+                "target_branch, status) VALUES (?, 'feature', 'main', "
+                "'in_progress')", (pid,))
+        row = self.query_one("SELECT kind FROM vcs_merges WHERE project_id = ?",
+                             (pid,))
+        self.assertEqual('branch_merge', row['kind'])
+
+    def test_a_non_merge_episode_can_be_recorded(self):
+        """The point of the column: an intent_ahead episode.
+
+        source_branch/target_branch stay NOT NULL and both carry the
+        current branch, which is true -- an intent-ahead conflict
+        really is between two writes to one branch -- rather than a
+        sentinel that later code has to special-case.
+        """
+        from db_utils import execute
+        execute("INSERT INTO projects (slug, name) VALUES "
+                "('episode-kind-intent', 'Episode Intent')")
+        pid = self.query_one("SELECT id FROM projects WHERE slug = "
+                             "'episode-kind-intent'")['id']
+        execute("INSERT INTO vcs_merges (project_id, source_branch, "
+                "target_branch, status, kind) VALUES (?, 'main', 'main', "
+                "'conflicted', 'intent_ahead')", (pid,))
+        row = self.query_one(
+            "SELECT kind, source_branch, target_branch, status "
+            "  FROM vcs_merges WHERE project_id = ?", (pid,))
+        self.assertEqual('intent_ahead', row['kind'])
+        self.assertEqual('main', row['source_branch'])
+        self.assertEqual('main', row['target_branch'])
+
+    def test_version_columns_accept_both_shapes(self):
+        """TEXT, not INTEGER, and the reason is in the two detectors.
+
+        Version skew reports integers (file_contents.version vs
+        checkout_snapshots.version); intent-ahead reports prose
+        ("workspace (stale)", "DB (via intent #2318)"). Every caller
+        only prints it, so an INTEGER column would force the
+        intent-ahead branch to invent a number it does not have.
+        """
+        from db_utils import execute
+        execute("INSERT INTO projects (slug, name) VALUES "
+                "('episode-versions', 'Episode Versions')")
+        pid = self.query_one("SELECT id FROM projects WHERE slug = "
+                             "'episode-versions'")['id']
+        execute("INSERT INTO vcs_merges (project_id, source_branch, "
+                "target_branch, status, kind) VALUES (?, 'main', 'main', "
+                "'conflicted', 'version_skew')", (pid,))
+        mid = self.query_one("SELECT id FROM vcs_merges WHERE project_id = ?",
+                             (pid,))['id']
+        for path, yours, current in (
+                ('src/bar.py', '41', '44'),
+                ('src/foo.py', 'workspace (stale)', 'DB (via intent #2318)')):
+            execute("INSERT INTO vcs_merge_files (merge_id, file_path, "
+                    "disposition, your_version, current_version) "
+                    "VALUES (?, ?, 'conflict', ?, ?)",
+                    (mid, path, yours, current))
+        rows = {r['file_path']: r for r in self.query_all(
+            "SELECT file_path, your_version, current_version "
+            "  FROM vcs_merge_files WHERE merge_id = ?", (mid,))}
+        self.assertEqual('41', rows['src/bar.py']['your_version'])
+        self.assertEqual('DB (via intent #2318)',
+                         rows['src/foo.py']['current_version'])
+
+    def test_the_unresolved_index_exists_and_is_partial(self):
+        """Partial on resolved_at IS NULL.
+
+        "Is anything still unresolved in this episode?" is the only
+        question asked of it, and resolved rows accumulate forever, so
+        a full index would grow without bound for no reader.
+        """
+        row = self.query_one(
+            "SELECT \"partial\" AS p FROM pragma_index_list('vcs_merge_files') "
+            " WHERE name = 'vcs_merge_files_unresolved'")
+        self.assertIsNotNone(row, "vcs_merge_files_unresolved is missing")
+        self.assertEqual(1, row['p'], "index must be partial")
+
+    def test_the_unresolved_index_is_actually_used(self):
+        plan = " ".join(r['detail'] for r in self.query_all(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM vcs_merge_files "
+            " WHERE merge_id = 1 AND resolved_at IS NULL"))
+        self.assertIn('vcs_merge_files_unresolved', plan, plan)
+
+
 class TestBaseVersionIsNoneWithoutABase(unittest.TestCase):
     """The empty-FileVersion bug, as a unit.
 
