@@ -326,3 +326,228 @@ class TestOrphanRulesAndAdvice:
                db.execute(EntityCommands._ORPHAN_SOURCES['ToolCall'])]
         assert got == ['8'], \
             "id 7 exists so its entity is not an orphan; only 8 is"
+
+
+# --- the three staleness layers --------------------------------------
+#
+# Added 2026-12-09 with the same discipline as the four above: the point
+# of each of these checks is the cases where it stays QUIET, because a
+# staleness light that fires on a transient CLI call, or that tells you
+# to restart a oneshot mid-run, is a light people learn to ignore.
+
+def _fake_pkg(h, ver="0.1.0"):
+    return f"{h * 32}-templedb-{ver}"
+
+
+def _fake_home(tmp_path, pkg):
+    """A fake $HOME whose .nix-profile/bin/templedb resolves into PKG.
+
+    The checks locate the installed package exactly as the real ones do
+    — `Path.home() / ".nix-profile" / "bin" / "templedb"`, resolved, then
+    two parents up for the store directory — so the fixture has to be
+    that shape rather than merely similar. Getting this wrong is why the
+    first run of these tests had every positive case abstaining and
+    every negative case passing for the wrong reason.
+    """
+    store = tmp_path / "store" / pkg / "bin"
+    store.mkdir(parents=True)
+    (store / "templedb").write_text("#!/bin/sh\n")
+    prof = tmp_path / ".nix-profile" / "bin"
+    prof.mkdir(parents=True)
+    (prof / "templedb").symlink_to(store / "templedb")
+    return tmp_path
+
+
+class TestProfileMatchesSystemClosure:
+    """The 2026-12-09 half-landed switch: system profile advanced,
+    `nixos-activation.service` never ran, ~/.nix-profile left an hour
+    behind on the old package while the switch printed success."""
+
+    def _run(self, cmd, home, closure_lines, returncode=0):
+        from pathlib import Path
+        completed = type("C", (), {"returncode": returncode,
+                                   "stdout": "\n".join(closure_lines)})()
+        with patch.object(Path, "home", staticmethod(lambda: home)), \
+             patch.object(type(cmd), "_this_db_manages_templedb",
+                            staticmethod(lambda: True)), \
+             patch("subprocess.run", return_value=completed):
+            return cmd._check_profile_matches_system_closure()
+
+    def test_fires_when_the_profile_is_not_in_the_system_closure(self, cmd, tmp_path):
+        old, new = _fake_pkg("a"), _fake_pkg("b")
+        home = _fake_home(tmp_path, old)
+        issues = self._run(cmd, home, [f"/nix/store/{new}"])
+        assert len(issues) == 1
+        assert old in issues[0] and new in issues[0]
+        # The remedy must be the switch, NOT `templedb reload`. The build
+        # already exists; sending someone through a full publish+rebuild
+        # to fix a missing symlink is the wrong-but-plausible advice this
+        # check exists to avoid.
+        assert "system-switch" in issues[0]
+        assert "reload" not in issues[0]
+
+    def test_silent_when_the_profile_is_what_the_closure_wants(self, cmd, tmp_path):
+        pkg = _fake_pkg("c")
+        home = _fake_home(tmp_path, pkg)
+        assert self._run(cmd, home, [f"/nix/store/{pkg}"]) == []
+
+    def test_abstains_when_the_closure_holds_no_templedb(self, cmd, tmp_path):
+        """templedb is installed per-user here. A closure with none means
+        this check has nothing to say about this machine, which is not
+        the same as something being wrong."""
+        home = _fake_home(tmp_path, _fake_pkg("d"))
+        assert self._run(cmd, home, ["/nix/store/xxx-coreutils-9.5"]) == []
+
+    def test_abstains_when_nix_store_fails(self, cmd, tmp_path):
+        home = _fake_home(tmp_path, _fake_pkg("e"))
+        assert self._run(cmd, home, ["anything"], returncode=1) == []
+
+    def test_does_not_match_a_differently_suffixed_package(self, cmd, tmp_path):
+        """`-templedb-<digit>` is anchored so templedb-backup-service and
+        friends cannot be mistaken for the package itself."""
+        pkg = _fake_pkg("f")
+        home = _fake_home(tmp_path, pkg)
+        issues = self._run(
+            cmd, home,
+            [f"/nix/store/{'0' * 32}-templedb-backup-service-0.1.0"])
+        assert issues == [], "a sibling package is not the closure's templedb"
+
+
+class TestLongLivedProcessesMatchInstalledBuild:
+
+    def _proc(self, tmp_path, entries):
+        """entries: {pid: (cmdline, cgroup_unit, environ)}"""
+        root = tmp_path / "proc"
+        root.mkdir()
+        for pid, (cmdline, unit, environ) in entries.items():
+            d = root / str(pid)
+            d.mkdir()
+            (d / "cmdline").write_bytes(cmdline.replace(" ", "\0").encode())
+            (d / "cgroup").write_text(
+                f"0::/user.slice/user-1000.slice/user@1000.service/{unit}\n")
+            (d / "environ").write_bytes(environ.encode())
+        # Noise that must be skipped without error.
+        (root / "cpuinfo").write_text("not a pid\n")
+        return root
+
+    def _run(self, cmd, home, proc_root, show):
+        from pathlib import Path
+        completed = type("C", (), {"returncode": 0, "stdout": show})()
+        with patch.object(Path, "home", staticmethod(lambda: home)), \
+             patch.object(type(cmd), "_this_db_manages_templedb",
+                            staticmethod(lambda: True)), \
+             patch("subprocess.run", return_value=completed):
+            return cmd._check_long_lived_processes_match_installed_build(
+                proc_root=str(proc_root))
+
+    def test_fires_for_a_stale_daemon(self, cmd, tmp_path):
+        installed, old = _fake_pkg("1"), _fake_pkg("2")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            42: (f"/py /nix/store/{old}/bin/templedb gui --port 8420",
+                 "templedb-gui.service", ""),
+        })
+        issues = self._run(cmd, home, proc,
+                           "Type=simple\nMainPID=42\nActiveState=active")
+        assert len(issues) == 1
+        assert "restart templedb-gui.service" in issues[0]
+
+    def test_a_oneshot_mid_run_is_never_flagged(self, cmd, tmp_path):
+        """The exclusion that matters most. templedb-agent-tick was
+        running an old build when this was written; its staleness heals
+        at the next firing, and the only thing a restart achieves is
+        killing an autonomous task partway."""
+        installed, old = _fake_pkg("3"), _fake_pkg("4")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            43: (f"/py /nix/store/{old}/bin/templedb ai agent tick",
+                 "templedb-agent-tick.service", ""),
+        })
+        issues = self._run(cmd, home, proc,
+                           "Type=oneshot\nMainPID=43\nActiveState=activating")
+        assert issues == []
+
+    def test_a_transient_cli_invocation_is_not_a_daemon(self, cmd, tmp_path):
+        installed, old = _fake_pkg("5"), _fake_pkg("6")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            44: (f"/py /nix/store/{old}/bin/templedb ai mcp serve",
+                 "session-2.scope", ""),
+        })
+        assert self._run(cmd, home, proc, "") == []
+
+    def test_an_agent_serve_backend_is_reported_without_a_systemctl_remedy(
+            self, cmd, tmp_path):
+        """Long-lived by design and outside any unit. Restarting it from
+        inside doctor would kill the session running doctor, so the
+        remedy has to be the user-facing one."""
+        installed, old = _fake_pkg("7"), _fake_pkg("8")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            45: (f"/py /nix/store/{old}/bin/templedb ai agent serve --stdio",
+                 "session-2.scope", ""),
+        })
+        issues = self._run(cmd, home, proc, "")
+        assert len(issues) == 1
+        assert "agent buffer" in issues[0]
+        assert "systemctl" not in issues[0]
+
+    def test_dev_mode_is_a_different_question(self, cmd, tmp_path):
+        installed, old = _fake_pkg("9"), _fake_pkg("a")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            46: (f"/py /nix/store/{old}/bin/templedb gui --port 8420",
+                 "templedb-gui.service", "TEMPLEDB_DEV_MODE=1\0PATH=/bin"),
+        })
+        assert self._run(cmd, home, proc,
+                         "Type=simple\nMainPID=46\nActiveState=active") == []
+
+    def test_a_current_daemon_is_silent(self, cmd, tmp_path):
+        installed = _fake_pkg("b")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            47: (f"/py /nix/store/{installed}/bin/templedb gui --port 8420",
+                 "templedb-gui.service", ""),
+        })
+        assert self._run(cmd, home, proc,
+                         "Type=simple\nMainPID=47\nActiveState=active") == []
+
+    def test_many_processes_on_one_build_group_into_one_action(self, cmd, tmp_path):
+        """Eight stale processes across two builds should read as the two
+        or three restarts they are, not as eight findings."""
+        installed, old = _fake_pkg("c"), _fake_pkg("d")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            pid: (f"/py /nix/store/{old}/bin/templedb ai agent serve --stdio",
+                  "session-2.scope", "")
+            for pid in (51, 52, 53)
+        })
+        issues = self._run(cmd, home, proc, "")
+        assert len(issues) == 1
+        assert "x3" in issues[0]
+
+    def test_a_db_that_does_not_manage_templedb_asserts_nothing(self, cmd, tmp_path):
+        """The gate both staleness checks share.
+
+        They read the live machine rather than tables, so without this
+        they made claims about the development host while running
+        against a synthetic fixture DB — which is how three real stale
+        daemons failed test_doctor_entities_clean_on_populated.
+        """
+        from pathlib import Path
+        installed, old = _fake_pkg("e"), _fake_pkg("f")
+        home = _fake_home(tmp_path, installed)
+        proc = self._proc(tmp_path, {
+            48: (f"/py /nix/store/{old}/bin/templedb gui --port 8420",
+                 "templedb-gui.service", ""),
+        })
+        completed = type("C", (), {
+            "returncode": 0,
+            "stdout": "Type=simple\nMainPID=48\nActiveState=active"})()
+        with patch.object(Path, "home", staticmethod(lambda: home)), \
+             patch.object(type(cmd), "_this_db_manages_templedb",
+                          staticmethod(lambda: False)), \
+             patch("subprocess.run", return_value=completed):
+            assert cmd._check_long_lived_processes_match_installed_build(
+                proc_root=str(proc)) == []
+            assert cmd._check_profile_matches_system_closure() == []

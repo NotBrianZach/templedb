@@ -3755,6 +3755,17 @@ WantedBy=timers.target
              self._check_no_new_unmaintained_columns),
             ('deployed_build_matches_db',
              self._check_deployed_build_matches_db),
+            # The other two layers a committed fix has to cross before it
+            # is actually running. deployed_build_matches_db compares the
+            # DB against whatever ~/.nix-profile resolves to; these ask
+            # whether that link is the one the live system wants, and
+            # whether anything long-lived is still executing an older
+            # one. All three can disagree at once, and each has a
+            # different remedy — see their docstrings.
+            ('profile_matches_system_closure',
+             self._check_profile_matches_system_closure),
+            ('long_lived_processes_match_installed_build',
+             self._check_long_lived_processes_match_installed_build),
             ('checkout_files_are_mode_locked',
              self._check_checkout_files_are_mode_locked),
             ('ingested_authorities_not_emptied',
@@ -6258,6 +6269,305 @@ WantedBy=timers.target
             f"the DB: {'; '.join(detail)} — committed code is not what runs. "
             f"Run `templedb reload` (publish + relock + rebuild + migrate)"
         ]
+
+    # ── The three staleness layers ───────────────────────────────────────
+    #
+    # A committed fix has to cross three gaps before a person is running
+    # it, and each one fails silently and differently:
+    #
+    #   1. DB -> installed package        deployed_build_matches_db
+    #   2. installed package -> profile   profile_matches_system_closure
+    #   3. profile -> running process     long_lived_processes_match_
+    #                                       installed_build
+    #
+    # Layer 1 was already checked. Layers 2 and 3 were both hit on
+    # 2026-12-09 within an hour of each other, which is what prompted
+    # them.
+    #
+    # There is a fourth gap that is deliberately NOT a check: a unit
+    # whose ExecStart is a profile path (`%h/.nix-profile/bin/templedb`)
+    # has identical text before and after its package is rebuilt, so
+    # home-manager finds nothing to restart. That is a chosen tradeoff,
+    # not drift — a store path there would churn the unit on every bump
+    # and restart daemons mid-run — so an invariant asserting against it
+    # would be red forever by design. Layer 3 catches its consequence,
+    # which is the part that can actually be acted on.
+
+    @staticmethod
+    def _this_db_manages_templedb():
+        """Whether this database is the one managing the host it runs on.
+
+        Both staleness checks below read the live machine — symlinks,
+        /proc, systemctl — rather than tables, and that is the point:
+        the drift they look for exists nowhere in the DB. But doctor is
+        run against whatever database it is pointed at, and a run
+        against an unrelated one has no business asserting anything
+        about this host's deployed build.
+
+        Without this gate they also leak host state into
+        test_doctor_entities_clean_on_populated, which builds a
+        synthetic DB and asserts doctor exits 0. It caught exactly that
+        on the first full run: three genuinely-stale daemons on the
+        development machine failed a test about a fixture. Every other
+        host-touching check is incidentally immune because it is driven
+        by table rows that a synthetic DB does not have —
+        deployed_build_matches_db reads ~/.nix-profile but only for
+        files it found under project 'templedb'. This makes the same
+        precondition explicit instead of emergent.
+        """
+        from db_utils import query_one
+        try:
+            return query_one(
+                "SELECT 1 AS ok FROM projects WHERE slug = 'templedb'"
+            ) is not None
+        except Exception:
+            return False
+
+    def _check_profile_matches_system_closure(self):
+        """Invariant: ~/.nix-profile serves the build the live system wants.
+
+        A `nixos-rebuild switch` does two things, and only the first is
+        reflected in the generation number. It sets
+        /nix/var/nix/profiles/system, and it runs the per-user activation
+        that installs `home.packages` into ~/.nix-profile. This host sets
+        `home-manager.useUserPackages = false`, so that second step is
+        the ONLY thing that puts templedb on anyone's PATH — there is no
+        /etc/profiles/per-user to fall back on.
+
+        Observed 2026-12-09: generation 412 landed at 08:26 with the new
+        templedb in its closure, `nixos-activation.service` ran at 07:24,
+        08:15 and 09:26 but *not* at 08:26, and ~/.nix-profile stayed on
+        08:15's package for an hour. `templedb nixos system-switch`
+        printed "✅ Switch successful! NixOS generation: 412" throughout.
+        Every unit here invokes ~/.nix-profile/bin/templedb, so every
+        templedb service was running superseded code after a switch that
+        reported success.
+
+        Not redundant with deployed_build_matches_db even though both
+        would have gone red. That one compares file hashes and concludes
+        "committed code is not what runs", whose remedy is
+        `templedb reload` — publish, relock, rebuild. Here the build
+        already exists and is already in the system closure; re-running
+        the identical switch finishes the activation and does not even
+        create a new generation. Sending someone through a full rebuild
+        to fix a missing symlink is the kind of wrong-but-plausible
+        advice that teaches people to ignore doctor.
+
+        Abstains rather than guessing when it cannot measure: no
+        ~/.nix-profile (source checkout, non-nix install), no
+        /run/current-system (not NixOS), nix-store unavailable, or a
+        system closure that contains no templedb at all. The last is the
+        interesting one — templedb is installed per-user here, so a
+        closure with none means this check has nothing to say about this
+        machine rather than that something is wrong.
+        """
+        import re
+        import subprocess
+        from pathlib import Path
+
+        if not self._this_db_manages_templedb():
+            return []
+        launcher = Path.home() / ".nix-profile" / "bin" / "templedb"
+        current_system = Path("/run/current-system")
+        if not launcher.exists() or not current_system.exists():
+            return []
+        try:
+            # <store>/<hash>-templedb-<ver>/bin/templedb -> the package dir
+            profile_pkg = launcher.resolve().parent.parent.name
+        except OSError:
+            return []
+
+        try:
+            out = subprocess.run(["nix-store", "-qR", str(current_system)],
+                                 capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if out.returncode != 0:
+            return []
+
+        # `-templedb-<digit>` and anchored, so templedb-backup-service and
+        # friends do not match. A closure legitimately holds more than one
+        # when an input is shared, hence a list rather than a single value.
+        pat = re.compile(r"-templedb-[0-9][0-9.]*$")
+        wanted = [line.rsplit("/", 1)[-1]
+                  for line in out.stdout.splitlines() if pat.search(line)]
+        if not wanted:
+            return []
+        if profile_pkg in wanted:
+            return []
+
+        # Phrased as divergence, not "behind". A separate `home-manager
+        # switch` can put the profile AHEAD of the system closure, and the
+        # remedy is the same either way because the system config is
+        # authoritative for home.packages on this host.
+        return [
+            f"~/.nix-profile serves {profile_pkg} but the current system "
+            f"closure wants {wanted[0]}"
+            + (f" (+{len(wanted) - 1} other)" if len(wanted) > 1 else "")
+            + " — the switch set the system profile without completing "
+              "user activation, so every unit using "
+              "~/.nix-profile/bin/templedb runs superseded code. Re-run "
+              "`templedb nixos system-switch system_config --yes`; it "
+              "finishes activation and will not create a new generation"
+        ]
+
+    def _check_long_lived_processes_match_installed_build(self, proc_root="/proc"):
+        """Invariant: no long-lived daemon is executing a superseded build.
+
+        A process holds the store path it was exec'd with for its whole
+        life. Nothing about a switch reaches inside one, so a daemon
+        started before a rebuild keeps serving the old code until someone
+        restarts it — and because the unit file, the profile and the DB
+        can all be perfectly current, every other staleness check is
+        green while this is wrong.
+
+        Both halves of that were observed on 2026-12-09. templedb-gui
+        answered 404 on a route that existed in the DB, in the installed
+        package and in git, because the service predated the switch; its
+        ExecStart is a profile path so home-manager saw no unit change to
+        restart. And `ai agent serve` backends kept an older tool list,
+        so an agent could not call a tool the installed server was
+        advertising.
+
+        Three exclusions, each of which would otherwise make this a
+        check nobody can act on:
+
+        - **oneshots.** templedb-agent-tick was mid-run on an old build
+          when this was written. Its staleness self-heals at the next
+          firing, and the only "remedy" a restart offers is killing an
+          autonomous task partway. Reported as a problem it would be
+          actively harmful advice.
+        - **transient CLI invocations.** Any `templedb <cmd>` a person or
+          script ran minutes ago is on whatever build was current then
+          and is about to exit. Only daemons (a unit's MainPID with
+          Type != oneshot) and `ai agent serve` — long-lived by design,
+          and the one the user actually reported — are judged.
+        - **dev mode.** TEMPLEDB_DEV_MODE=1 processes deliberately run a
+          checkout rather than the package; "is the checkout current" is
+          a different question, answered by the staleness banner in
+          _devmode.py.
+
+        Groups by (what to restart, store path) so eight processes across
+        two old builds read as the two or three actions they actually
+        are.
+
+        `proc_root` is a seam for the tests, which is worth one parameter
+        of test-only surface: the three exclusions above are the whole
+        substance of this check, and a test that cannot stage a fake
+        oneshot cannot show the harmful advice stays unsaid. The doctor
+        runner calls it with no arguments.
+        """
+        import re
+        import subprocess
+        from pathlib import Path
+        from db_utils import pid_cmdline
+
+        if not self._this_db_manages_templedb():
+            return []
+        launcher = Path.home() / ".nix-profile" / "bin" / "templedb"
+        if not launcher.exists():
+            return []
+        try:
+            installed = launcher.resolve().parent.parent.name
+        except OSError:
+            return []
+
+        pat = re.compile(r"/nix/store/[a-z0-9]{32}-templedb-[0-9][0-9.]*")
+        proc = Path(proc_root)
+        if not proc.is_dir():
+            return []
+
+        candidates = []
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                # Another user's process, or it exited mid-scan. Either
+                # way not ours to judge.
+                continue
+            cmdline = raw.replace(b"\0", b" ").decode(errors="replace")
+            m = pat.search(cmdline)
+            if not m:
+                continue
+            pkg = m.group(0).rsplit("/", 1)[-1]
+            if pkg == installed:
+                continue
+            try:
+                env = (entry / "environ").read_bytes().decode(errors="replace")
+            except OSError:
+                env = ""
+            if "TEMPLEDB_DEV_MODE=1" in env:
+                continue
+            candidates.append((entry.name, pkg, cmdline))
+
+        if not candidates:
+            return []
+
+        # Resolve each candidate's unit once. A unit's Type and MainPID
+        # together answer "is this a daemon whose staleness persists".
+        unit_info = {}
+
+        def _unit_of(pid):
+            try:
+                cgroup = (proc / pid / "cgroup").read_text()
+            except OSError:
+                return None
+            found = re.findall(r"[A-Za-z0-9@_.\\-]+\.(?:service|scope)", cgroup)
+            return found[-1] if found else None
+
+        def _show(unit):
+            if unit in unit_info:
+                return unit_info[unit]
+            info = {}
+            try:
+                r = subprocess.run(
+                    ["systemctl", "--user", "show", unit,
+                     "-p", "Type", "-p", "MainPID", "-p", "ActiveState"],
+                    capture_output=True, text=True, timeout=10)
+                for line in r.stdout.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        info[k] = v.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            unit_info[unit] = info
+            return info
+
+        actionable = {}
+        for pid, pkg, cmdline in candidates:
+            unit = _unit_of(pid)
+            if unit and unit.endswith(".service"):
+                info = _show(unit)
+                if not info:
+                    continue
+                if info.get("Type") == "oneshot":
+                    continue          # self-heals next firing
+                if info.get("MainPID") != pid:
+                    continue          # a worker, not the daemon itself
+                key = (f"systemctl --user restart {unit}", pkg)
+            elif "ai agent serve" in cmdline:
+                # Started by Emacs, outside any service. Restarting it
+                # from here would kill the session driving this very
+                # check, so the remedy is the user-facing one.
+                key = ("reopen the agent buffer (its `ai agent serve` "
+                       "backend predates the build)", pkg)
+            else:
+                continue              # transient CLI invocation
+            actionable.setdefault(key, []).append(pid)
+
+        issues = []
+        for (remedy, pkg), pids in sorted(actionable.items()):
+            role = pid_cmdline(pids[0])
+            count = f" x{len(pids)}" if len(pids) > 1 else ""
+            issues.append(
+                f"`{role}`{count} is running {pkg} but {installed} is "
+                f"installed — a process keeps the build it was exec'd "
+                f"with, so this one serves superseded code however "
+                f"current the DB, package and unit file are. Fix: {remedy}"
+            )
+        return issues
 
     def _check_no_new_unmaintained_columns(self):
         """Invariant: no column has started holding no information.
