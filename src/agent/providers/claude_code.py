@@ -163,6 +163,22 @@ class ClaudeCodeProvider(BaseProvider):
         "identified but aren't answering right now (* Open Questions). "
         "Use each only when it genuinely applies — don't manufacture entries "
         "just to fill sections. "
+        # Findings was append-only in practice until 2026-12-09: 0 of 3659
+        # entries had ever been retracted, against 409/1477 todos closed
+        # and 46/191 questions answered. Partly a missing tool, now added
+        # — but todo_done and question_answered are not named here either
+        # and still get called, because their names pair obviously with
+        # the add verbs. finding_remove does not, so it gets said out loud.
+        "These three sections are state, not a log: keep them true as you "
+        "go. Close a todo with mcp__templedb__templedb_agent_todo_done the "
+        "moment you finish it, and when your own later work disproves or "
+        "supersedes a finding you recorded earlier in the session — you "
+        "fixed the thing it described, a new measurement contradicts it, "
+        "you replaced it with something more precise — retract it with "
+        "mcp__templedb__templedb_agent_finding_remove rather than leaving "
+        "it to be read as current. The user scans * Findings instead of "
+        "re-reading the conversation, so a stale entry there is read as a "
+        "fact. "
         # Suggested next prompts — kept current DURING the turn, not
         # just stamped at the end of it. End-of-turn-only had two
         # failure modes, both observed: a forgotten call left the

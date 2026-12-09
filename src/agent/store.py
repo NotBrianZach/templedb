@@ -622,8 +622,16 @@ def merge_section_entry(session_id, section, entry_id, updates):
 
 
 def remove_section_entry(session_id, section, entry_id):
-    """Delete a single entry. Returns rows affected."""
-    return _retry_on_lock(lambda: execute(
+    """Delete a single entry. Returns rows affected.
+
+    `execute_rowcount`, not `execute`: the latter returns lastrowid, so
+    the docstring above was false and a caller asking "did that entry
+    exist?" got a truthy answer either way. No caller read the value
+    until `templedb_agent_finding_remove` needed exactly that, to tell
+    "retracted" apart from "there is no such finding, you are retracting
+    a hallucinated id".
+    """
+    return _retry_on_lock(lambda: execute_rowcount(
         """DELETE FROM agent_session_sections
             WHERE session_id = ? AND section = ? AND entry_id = ?""",
         (session_id, section, entry_id),

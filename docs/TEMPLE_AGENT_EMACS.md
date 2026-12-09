@@ -83,10 +83,36 @@ a distinct owner and lifecycle.
 
 | Section | Written by |
 |---|---|
-| `Findings` | `templedb_agent_note_finding` |
+| `Findings` | `templedb_agent_note_finding` / `_finding_remove` |
 | `Todo` | `templedb_agent_todo_add` / `_todo_done` |
 | `Open Questions` | `templedb_agent_question_add` / `_question_answered` |
 | `dynamic:*` | `templedb_agent_section_write` — arbitrary named sections |
+
+All three built-in sections are **state, not a log**: each add verb has a
+closing verb, and an agent is expected to use it. `_finding_remove` was
+missing until 2026-12-09, and the shape of the gap is worth remembering,
+because it reads as a behaviour problem and is not one. Measured across
+the whole database the day it was added:
+
+| Section | Entries | Closed |
+|---|---|---|
+| `todo` | 1477 | 409 |
+| `open-questions` | 191 | 46 |
+| `findings` | 3659 | **0** |
+
+Zero out of 3659, in 606 sessions — not agents neglecting findings while
+closing todos at 28%, but the one section with nothing to call. Both
+halves of the transport were already in place: `remove_section_entry` is
+what the user→agent "I deleted this line" path uses, and
+`templedb-agent.el` has handled `agent.section.finding.remove` since the
+sections shipped. Only the agent-facing tool was absent.
+
+`_finding_remove` **deletes** rather than flagging `superseded` and
+rendering it struck through, which is what `_todo_done` does. A done
+todo is still true and worth seeing; a retracted finding is false, and a
+pane whose job is "facts you can trust at a glance" is made worse by
+keeping false ones visible however they are styled. Its required
+`reason` plus the `tool_calls` row is the audit trail.
 
 **Neither:**
 

@@ -148,6 +148,7 @@ class MCPServer:
             # `templedb ai agent`; each tool no-ops with a clear error
             # message when TEMPLEDB_AGENT_SESSION_ID isn't set).
             "templedb_agent_note_finding":      self.tool_agent_note_finding,
+            "templedb_agent_finding_remove":    self.tool_agent_finding_remove,
             "templedb_agent_todo_add":          self.tool_agent_todo_add,
             "templedb_agent_todo_done":         self.tool_agent_todo_done,
             "templedb_agent_question_add":      self.tool_agent_question_add,
@@ -685,7 +686,7 @@ class MCPServer:
             # and survives session close/reopen.
             {
                 "name": "templedb_agent_note_finding",
-                "description": "Record a discovery you made during this session into the * Findings section of the Emacs agent buffer. Use for concrete, non-obvious facts worth surfacing (e.g. 'the auth cookie sets SameSite=None only in prod'). Prefer this over inlining findings in your reply when the user is likely to want to scan them later. refs is optional — pass file paths or tool_ids that back up the claim.",
+                "description": "Record a discovery you made during this session into the * Findings section of the Emacs agent buffer. Use for concrete, non-obvious facts worth surfacing (e.g. 'the auth cookie sets SameSite=None only in prod'). Prefer this over inlining findings in your reply when the user is likely to want to scan them later. refs is optional — pass file paths or tool_ids that back up the claim. Returns the finding's id; keep it, because when your own later work disproves or supersedes the finding you are expected to retract it with templedb_agent_finding_remove. Findings is a list of things that are currently TRUE, not a log of things you once believed — an unretracted wrong finding is worse than no finding, because the user scans this pane instead of re-reading the conversation.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -693,6 +694,18 @@ class MCPServer:
                         "refs": {"type": "array", "items": {"type": "string"}, "description": "Optional file paths or tool_ids"}
                     },
                     "required": ["text"]
+                }
+            },
+            {
+                "name": "templedb_agent_finding_remove",
+                "description": "Retract a finding from * Findings that is no longer true. Call this the moment your own work invalidates something you recorded earlier in the session: you fixed the thing the finding described, a later measurement contradicted it, or you replaced it with a more precise finding. Pass the id that templedb_agent_note_finding returned. This is the Findings counterpart of templedb_agent_todo_done and templedb_agent_question_answered — before it existed, Findings was append-only, and long sessions accumulated dozens of entries of which some were actively misleading. Retracting is cheap and expected; do not leave a known-false entry standing because it documents your progress, that is what your reply text is for.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "The finding id returned by templedb_agent_note_finding"},
+                        "reason": {"type": "string", "description": "Why it is going — e.g. 'fixed, the unit now has limits', 'superseded by a measurement 10x lower', 'disproved: the file was never read'. Recorded with the tool call so the retraction is auditable."}
+                    },
+                    "required": ["id", "reason"]
                 }
             },
             {
@@ -1683,6 +1696,73 @@ class MCPServer:
             summary="Finding recorded",
         )
         return {"content": [{"type": "text", "text": f"finding {entry_id} recorded"}]}
+
+    def tool_agent_finding_remove(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Retract a finding whose claim no longer holds.
+
+        The missing third verb. `todo` had add+done and `open-questions`
+        had add+answered, but `findings` had only add — so an agent that
+        disproved its own earlier finding had no way to say so. Measured
+        2026-12-09 across the whole database: 409 of 1477 todos marked
+        done, 46 of 191 questions answered, and **0 of 3659 findings**
+        ever retracted. That is not agents being lazy about findings; it
+        is the one section with nothing to call.
+
+        Both halves of the transport already existed. `store`'s
+        `remove_section_entry` is what the Emacs→agent "user deleted
+        this line" path uses, and templedb-agent.el has handled
+        `agent.section.finding.remove` since the sections were added —
+        it was only ever emitted in the user→agent direction. So this is
+        a tool, not a feature: nothing new renders, nothing new is
+        stored.
+
+        Removal rather than a `superseded` flag that renders struck
+        through, which is what `todo_done` does. A done todo is still
+        true and worth seeing; a retracted finding is *false*, and a
+        pane whose whole job is "facts you can trust at a glance" is
+        made worse by keeping false ones visible, however they are
+        styled. The audit trail lives in `tool_calls` — this call, with
+        its reason, is itself the record.
+
+        `reason` is required. A retraction with no reason cannot be told
+        apart later from a mis-typed id, and "superseded by X" vs
+        "disproved" is exactly the distinction someone reading the log
+        will want.
+        """
+        sid = self._agent_session_id("templedb_agent_finding_remove")
+        if isinstance(sid, dict): return sid
+        entry_id = (args.get("id") or "").strip()
+        reason = (args.get("reason") or "").strip()
+        if not entry_id:
+            return {"content": [{"type": "text", "text": "id is required"}], "isError": True}
+        if not reason:
+            return {"content": [{"type": "text",
+                "text": "reason is required — say what makes the finding false now"}],
+                "isError": True}
+        from agent import store as _store
+        # Read before deleting so the confirmation can echo the text. An
+        # agent retracting by id has no other way to check it picked the
+        # right one, and "removed f3a91c" is unverifiable at a glance.
+        existing = next(
+            (e for e in _store.get_sections(sid).get("findings", [])
+             if e.get("id") == entry_id),
+            None,
+        )
+        removed = _store.remove_section_entry(sid, "findings", entry_id)
+        if not removed:
+            # Not isError: a no-op retraction is a mistake to correct, not
+            # a failure to abort the turn over. The likeliest cause is an
+            # id from a different session, since sections are per-session.
+            return {"content": [{"type": "text",
+                "text": f"no finding {entry_id} in this session — nothing removed"}]}
+        _store.create_pending_event(
+            sid, "agent.section.finding.remove",
+            {"id": entry_id, "reason": reason},
+            summary="Finding retracted")
+        was = existing.get("text") if existing else None
+        tail = f' — was: "{was}"' if was else ""
+        return {"content": [{"type": "text",
+            "text": f"finding {entry_id} retracted ({reason}){tail}"}]}
 
     def tool_agent_todo_add(self, args: Dict[str, Any]) -> Dict[str, Any]:
         sid = self._agent_session_id("templedb_agent_todo_add")

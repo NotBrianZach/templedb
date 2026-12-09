@@ -51,6 +51,7 @@ class TestMCPToolsRegistration(unittest.TestCase):
     def test_agent_section_tools_registered(self):
         srv = self._server()
         for name in ("templedb_agent_note_finding",
+                     "templedb_agent_finding_remove",
                      "templedb_agent_todo_add",
                      "templedb_agent_todo_done",
                      "templedb_agent_question_add",
@@ -193,6 +194,44 @@ class TestMCPToolsWithSession(unittest.TestCase):
         events = self._pending_events()
         self.assertTrue(any(e["event_type"] == "agent.section.finding.add"
                             for e in events))
+
+    def test_finding_remove_retracts_and_emits(self):
+        self.srv.tools["templedb_agent_note_finding"]({"text": "keep me"})
+        self.srv.tools["templedb_agent_note_finding"]({"text": "retract me"})
+        target = next(f for f in self._sections()["findings"]
+                      if f["text"] == "retract me")
+        r = self.srv.tools["templedb_agent_finding_remove"](
+            {"id": target["id"], "reason": "fixed, no longer true"})
+        self.assertFalse(r.get("isError"))
+        # The confirmation echoes the text, which is the only way an agent
+        # retracting by opaque id can see it picked the right entry.
+        self.assertIn("retract me", r["content"][0]["text"])
+        remaining = [f["text"] for f in self._sections()["findings"]]
+        self.assertEqual(["keep me"], remaining)
+        self.assertTrue(any(e["event_type"] == "agent.section.finding.remove"
+                            for e in self._pending_events()))
+
+    def test_finding_remove_requires_reason(self):
+        self.srv.tools["templedb_agent_note_finding"]({"text": "x"})
+        entry_id = self._sections()["findings"][0]["id"]
+        r = self.srv.tools["templedb_agent_finding_remove"]({"id": entry_id})
+        self.assertTrue(r.get("isError"))
+        # Still there — a rejected call must not half-apply.
+        self.assertEqual(1, len(self._sections()["findings"]))
+
+    def test_finding_remove_unknown_id_is_a_no_op_not_a_failure(self):
+        """Depends on remove_section_entry returning a ROWCOUNT.
+
+        It used to return `execute()`'s lastrowid, which is truthy for a
+        DELETE that matched nothing, so this would have reported a
+        successful retraction of an id that was never there.
+        """
+        r = self.srv.tools["templedb_agent_finding_remove"](
+            {"id": "deadbeefcafe", "reason": "typo'd the id"})
+        self.assertFalse(r.get("isError"))
+        self.assertIn("nothing removed", r["content"][0]["text"])
+        self.assertFalse(any(e["event_type"] == "agent.section.finding.remove"
+                             for e in self._pending_events()))
 
     def test_todo_flow(self):
         r = self.srv.tools["templedb_agent_todo_add"]({
