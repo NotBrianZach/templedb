@@ -1596,6 +1596,23 @@ class FileCommands(Command):
                 # tracked with current content before the scanner learned
                 # to ignore the shape (SKIP_FILE_PATTERNS). Clean up our
                 # own debris rather than relying on that filter alone.
+                #
+                # `os.replace` swaps the inode, so the mirrored file
+                # inherits the temp file's umask mode and silently drops
+                # whatever mode the target carried. In a canonical
+                # checkout that mode is the read-only lock materialize
+                # applies, so every `file set` retired the lock on one
+                # more file — and because the replace is a rename into a
+                # writable *directory* rather than a write to the locked
+                # file, it never failed to warn anyone. Observed on
+                # system_config hosts/zachgigamothers.nix 2026-12-07,
+                # which checkout_files_are_mode_locked then reported as
+                # the lone writable file in an otherwise locked tree.
+                # Carry the target's mode across the swap.
+                try:
+                    prior_mode = os.stat(target).st_mode & 0o7777
+                except OSError:
+                    prior_mode = None
                 try:
                     if isinstance(content, (bytes, bytearray)):
                         with open(tmp, "wb") as f:
@@ -1604,6 +1621,15 @@ class FileCommands(Command):
                         with open(tmp, "w", encoding="utf-8") as f:
                             f.write(content)
                     os.replace(tmp, target)
+                    if prior_mode is not None:
+                        try:
+                            os.chmod(target, prior_mode)
+                        except OSError:
+                            # Same best-effort contract as materialize's
+                            # re-lock: a mode we cannot restore is not
+                            # worth failing the mirror over, and the
+                            # content is already in place.
+                            pass
                 except BaseException:
                     # BaseException, not Exception: a KeyboardInterrupt
                     # here is exactly the case that produced the debris.

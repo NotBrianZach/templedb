@@ -180,3 +180,9 @@ try:
 except Exception as e:
     logger.warning(f'Failed to load GUI page entities: {e}')
 
+try:
+    from gui_pages.cron import router as cron_router
+    app.include_router(cron_router)
+except Exception as e:
+    logger.warning(f'Failed to load GUI page cron: {e}')
+

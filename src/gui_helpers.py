@@ -186,6 +186,14 @@ def _base(title: str, body: str, active: str = "") -> HTMLResponse:
             ("agent-sessions", "/agent-sessions", "Sessions", ", J"),
             ("agent-work-log", "/agent-work-log", "Work log", ", W"),
             ("agent-sections", "/agent-sections", "Notes",  ", B"),
+            # No keybinding on purpose. `templedb-dispatch` is where the
+            # ", X" hints above resolve, and it has no free mnemonic key:
+            # ", c" is Commit and ", C" is the code browser, so either
+            # choice reads as a shadow of a binding that already does
+            # something. The hints in this list are already ahead of that
+            # transient in places (", B" is Backup there, Notes here) and
+            # adding a tenth one is not how that gets fixed.
+            ("cron", "/cron", "Cron", ""),
             ("entities", "/entities",  "Entities",   ", e"),
             ("hygiene", "/hygiene",    "Hygiene",    ", H"),
             ("summary", "/summary",    "Summary",    ", h"),
