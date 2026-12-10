@@ -209,10 +209,12 @@ class TestOrphanRulesAndAdvice:
 
         `prune-orphans` is gated on `_ORPHAN_SOURCES` and exits with
         "No orphan rule for kind(s): X" otherwise. Commit, AgentSession
-        and ToolCall were all advised and all refused.
+        and ToolCall were all advised and all refused. EditIntent was
+        the last one left: 12 stale nodes on 2026-12-10 that the check
+        reported and the command would not take.
         """
         from cli.commands.entity import EntityCommands
-        for kind in ('Commit', 'AgentSession', 'ToolCall'):
+        for kind in ('Commit', 'AgentSession', 'ToolCall', 'EditIntent'):
             assert kind in EntityCommands._ORPHAN_SOURCES, \
                 f"{kind} is named by the remedy but has no orphan rule"
 
@@ -229,6 +231,7 @@ class TestOrphanRulesAndAdvice:
         ('Commit', 'vcs_commits', None),
         ('AgentSession', 'agent_sessions', 'session_uuid'),
         ('ToolCall', 'tool_calls', 'id'),
+        ('EditIntent', 'edit_intents', 'id'),
     ])
     def test_each_new_rule_names_its_real_source_table(self, kind, table, col):
         from cli.commands.entity import EntityCommands

@@ -7478,6 +7478,26 @@ WantedBy=timers.target
                    SELECT 1 FROM tool_calls t
                     WHERE CAST(t.id AS TEXT) = e.external_ref)
         """,
+        # EditIntent external_ref is edit_intents.id -- `_ingest_intent`
+        # upserts on str(it['id']), and `every_edit_intent_has_entity`
+        # joins the same way, so the mapping is one-to-one. Intents go
+        # when the project that owned them does: deleting a project
+        # cascades its edit_intents rows and leaves the graph nodes
+        # behind forever. 12 stale nodes on 2026-12-10, all from
+        # projects that no longer exist (11 from two neko-lan-host
+        # imports, 1 from the proj_a test fixture), none carrying a
+        # single relation. entity_counts_match_source_tables was
+        # reporting the delta while its own remedy said to add a rule
+        # here, which is the same gap Commit, AgentSession and ToolCall
+        # had on 2026-11-28.
+        'EditIntent': """
+            SELECT e.id, e.external_ref, e.label, e.source_authority
+              FROM entities e
+             WHERE e.kind = 'EditIntent'
+               AND NOT EXISTS (
+                   SELECT 1 FROM edit_intents i
+                    WHERE CAST(i.id AS TEXT) = e.external_ref)
+        """,
     }
 
     def graph_prune_orphans(self, args) -> int:
