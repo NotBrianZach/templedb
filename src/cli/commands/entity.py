@@ -2775,6 +2775,33 @@ WantedBy=timers.target
 
     # ==== REPORT LINKS ========================================================
 
+    def _resolve_report(self, report_path: str):
+        """Resolve a report_path to its `reports` row and owning project.
+
+        Three accepted forms, because three are in the data. The
+        `<project>/<slug>` form is what `reports list` prints and what
+        every row written since reports moved into the table carries. A
+        bare slug is what people type. `reports/<date>-<name>.html` is the
+        historical path from when reports were files on disk, and it is
+        still the `report_path` on the rows migration 143 backfilled, so
+        dropping it would make this helper unable to re-resolve the very
+        rows that prove the column can be populated.
+
+        Returns None rather than raising; the callers turn that into a
+        refusal, since the alternative is a NULL `report_id`.
+        """
+        from db_utils import query_one
+        return query_one(
+            """SELECT r.id, r.slug, p.slug AS owner_slug
+                 FROM reports r
+                 JOIN projects p ON p.id = r.project_id
+                WHERE p.slug || '/' || r.slug = ?
+                   OR r.slug = ?
+                   OR r.legacy_path = ?
+                LIMIT 1""",
+            (report_path, report_path, report_path),
+        )
+
     def report_link(self, args) -> int:
         """Manually record a Report ↔ Commit link at confidence='confirmed'."""
         from db_utils import query_one, execute
@@ -2792,7 +2819,38 @@ WantedBy=timers.target
             logger.error(f"No commit matches {args.commit!r}")
             return 1
         commit_hash = matches['commit_hash']
-        slug = matches['slug']
+
+        # RESOLVE THE REPORT RATHER THAN LEAVE report_id NULL.
+        #
+        # `report_impls_reference_valid_reports` joins on `report_id`, and
+        # BOTH writers in this file used to omit the column -- so every
+        # link made after migration 143 backfilled it landed as an instant
+        # violation of that check. Rows #88-#91 (2026-12-07) were the first
+        # four, and every one of them pointed at a report that existed the
+        # whole time: the data was fine, the writer was not. The check's own
+        # docstring records "87 of 87 populated, measured 2026-11-21", which
+        # was true of the backfill and never true of anything written after.
+        #
+        # Refusing beats inserting. A row with a NULL report_id is not a
+        # link to be repaired later, it is a doctor failure the moment it
+        # is written, and the backfill migration cannot invent the answer
+        # for a report_path that resolves to nothing.
+        #
+        # `project_slug` now comes from the REPORT's owner, not the
+        # commit's. The check compares it against `reports.project_id` and
+        # this used to copy `matches['slug']`, the project owning the
+        # COMMIT -- which diverges the moment a report in one project cites
+        # a commit in another, producing the second half of the same
+        # check's complaint.
+        report = self._resolve_report(args.report_path)
+        if not report:
+            logger.error(
+                f"No report matches {args.report_path!r} - refusing to "
+                f"write a link whose report_id would be NULL, which "
+                f"report_impls_reference_valid_reports flags on the next "
+                f"run. `templedb reports list` prints the slugs.")
+            return 1
+        slug = report['owner_slug']
 
         # Upsert with confidence='confirmed', preserve prior link's note.
         existing = query_one(
@@ -2809,9 +2867,12 @@ WantedBy=timers.target
                       SET confidence = 'confirmed',
                           note = COALESCE(?, note),
                           linked_by = ?,
-                          linked_at = datetime('now')
+                          linked_at = datetime('now'),
+                          report_id = ?,
+                          project_slug = ?
                     WHERE id = ?""",
-                (args.message, author, existing['id']),
+                (args.message, author, report['id'], slug,
+                 existing['id']),
             )
             print(f"✓ Link updated to confirmed: {args.report_path} ↔ "
                   f"{commit_hash[:12]}")
@@ -2819,10 +2880,10 @@ WantedBy=timers.target
             execute(
                 """INSERT INTO report_implementations
                        (report_path, project_slug, commit_hash,
-                        confidence, note, linked_by)
-                     VALUES (?, ?, ?, 'confirmed', ?, ?)""",
+                        confidence, note, linked_by, report_id)
+                     VALUES (?, ?, ?, 'confirmed', ?, ?, ?)""",
                 (args.report_path, slug, commit_hash,
-                 args.message, author),
+                 args.message, author, report['id']),
             )
             print(f"✓ Link created (confirmed): {args.report_path} ↔ "
                   f"{commit_hash[:12]}")
