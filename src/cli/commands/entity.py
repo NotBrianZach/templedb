@@ -3835,6 +3835,8 @@ WantedBy=timers.target
              self._check_commit_hash_is_canonical),
             ('cli_help_is_populated',
              self._check_cli_help_is_populated),
+            ('help_groups_cover_all_commands',
+             self._check_help_groups_cover_all_commands),
             ('generated_file_matches_generator',
              self._check_generated_file_matches_generator),
             ('blob_refcount_is_accurate',
@@ -5989,6 +5991,108 @@ WantedBy=timers.target
             f"add_parser(help=...) -- which the parent records -- or its own "
             f"description=. See docs/CLI_SURFACE.md."
         ]
+
+    def _check_help_groups_cover_all_commands(self):
+        """Invariant: every top-level command is placed in a help group.
+
+        Sibling of cli_help_is_populated, guarding the other channel.
+        That one asserts the help STRING exists for `admin schema`; this
+        asserts a human reading `templedb --help` is told the command
+        exists at all.
+
+        Measured 2026-12-11, the hand-written epilog it replaced listed
+        18 of 45 top-level groups. The 27 omissions were not obscure:
+        `summary`, which CLAUDE.md calls the authoritative health view,
+        and the entire entity-graph layer -- entity, ingest, doctor,
+        provenance, reconcile, source, intent, report, claims, hygiene,
+        tool. Every command in this very module was unreachable from
+        top-level help.
+
+        The reason it deserves a slot is the same asymmetry that earned
+        cli_help_is_populated one, inverted. There, the human channel
+        worked while the agent channel was empty. Here the agent channel
+        is complete -- `admin schema` has always enumerated all 463 --
+        while the human channel silently omitted 60% of the surface.
+        Neither failure is visible from the other side, so each needs
+        its own check.
+
+        What this CANNOT catch, stated because the gap is the
+        interesting part: the epilog is now generated and un-grouped
+        commands fall into "Other", so a new command always renders
+        somewhere. This check therefore no longer guards against
+        INVISIBILITY, which is now structurally impossible. It guards
+        against "Other" quietly becoming the largest group -- an
+        un-triaged pile reads as "miscellaneous" to a user, which is
+        only marginally better than absent. It fails on the first
+        un-grouped command, while the fix is still one line.
+        """
+        try:
+            from cli.core import cli as _cli
+            from cli.core import COMMAND_GROUPS, _registered_top_level
+        except Exception as e:
+            return [f"could not import the CLI parser tree: {e}"]
+
+        try:
+            registered = _registered_top_level(_cli.parser)
+        except Exception as e:
+            return [f"could not read top-level commands: {e}"]
+
+        if not registered:
+            # ABSTAIN, do not report. cli.core.cli is a module-global
+            # whose parser is empty until cli/__init__.py's
+            # register_all() runs, which happens inside main() -- so it
+            # is always populated when an operator runs doctor through
+            # the CLI, and never populated when doctor is driven
+            # in-process (tests, or any library caller).
+            #
+            # Reporting that as a violation would make
+            # doctor_entities() non-zero for every in-process caller
+            # while describing a CLI that was never built, which is the
+            # generated_file_matches_generator mistake: an inability to
+            # measure is not a measurement. Logged rather than silent so
+            # a genuinely broken parser tree is still findable.
+            #
+            # cli_help_is_populated abstains here too, though
+            # incidentally -- an empty tree yields an empty command list
+            # and so nothing missing. This says it on purpose.
+            logger.info(
+                "help_groups_cover_all_commands cannot verify: no "
+                "top-level commands are registered on cli.core.cli, so "
+                "there is no parser tree to check. The invariant is "
+                "unverified, not satisfied.")
+            return []
+
+        claimed = {n for names in COMMAND_GROUPS.values() for n in names}
+        ungrouped = sorted(n for n in registered if n not in claimed)
+
+        issues = []
+        if ungrouped:
+            shown = ', '.join(ungrouped[:8])
+            more = (f" (+{len(ungrouped) - 8} more)"
+                    if len(ungrouped) > 8 else '')
+            issues.append(
+                f"{len(ungrouped)} of {len(registered)} top-level "
+                f"command(s) are not in any help group and render under "
+                f"\"Other\": {shown}{more}. Add each to the right group in "
+                f"COMMAND_GROUPS in src/cli/core.py — one line, and the "
+                f"listing text itself comes from the command's own help=."
+            )
+
+        # A group naming a command that no longer registers is the other
+        # direction of the same rot: harmless in the output (the
+        # renderer intersects with what registered) but it means the
+        # table is describing a CLI that no longer exists, and the next
+        # person to read it is misled about what is there.
+        stale = sorted(n for n in claimed if n not in registered)
+        if stale:
+            issues.append(
+                f"COMMAND_GROUPS names {len(stale)} command(s) that no "
+                f"longer register: {', '.join(stale[:8])}. Remove them from "
+                f"src/cli/core.py — the renderer already skips them, so this "
+                f"is invisible in `templedb --help` and will not self-correct."
+            )
+
+        return issues
 
     def _check_commit_hash_is_canonical(self):
         """Invariant: commit_hash holds native ids, git SHAs go in

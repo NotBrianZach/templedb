@@ -2846,10 +2846,24 @@ class TestReconcileHistory:
         cmd.doctor_entities(argparse.Namespace(check=None))
         conn = sqlite3.connect(populated_env["db_path"])
         conn.row_factory = sqlite3.Row
+        # No LIMIT. This was `ORDER BY id DESC LIMIT 50` against a check
+        # list that had already reached 51, so the newest-50 window had
+        # silently stopped covering the FIRST check of the pass --
+        # edit_intent_applied_to_valid_commit, asserted below, runs
+        # first and so is the oldest row. Adding the 52nd check turned
+        # that into a failure whose message
+        # ("'edit_intent_applied_to_valid_commit' not in {...}") claims
+        # the check did not run, while the captured stdout of the same
+        # test shows it running and passing.
+        #
+        # Exactly the bug test_doctor_history_prints below records
+        # fixing for the same reason: a fixed window over a growing set
+        # is an arbitrary slice, and it reports as absence. populated_env
+        # builds the DB fresh, so every row here is from this one pass.
         rows = conn.execute(
             """SELECT check_name, status, issue_count
                  FROM invariant_checks
-                ORDER BY id DESC LIMIT 50"""
+                ORDER BY id DESC"""
         ).fetchall()
         conn.close()
         assert len(rows) > 0, "doctor should have inserted invariant_checks rows"
@@ -3179,6 +3193,21 @@ class TestReportImplementations:
                    (file_id, content_hash, file_size_bytes, is_current)
                  VALUES (?, ?, ?, 1)""",
             (fid, chash, len(content)),
+        )
+        # And the `reports` row the file stands for. `report_link` resolves
+        # report_path to a reports row so it can populate `report_id`
+        # rather than leaving the NULL that
+        # report_impls_reference_valid_reports flags, and it refuses when
+        # nothing resolves. A fixture that seeded only the file rows
+        # therefore exercised the refusal, not the link. `legacy_path` is
+        # the column matching the historical 'reports/<name>.html' form
+        # these tests pass in.
+        conn.execute(
+            """INSERT INTO reports
+                   (project_id, slug, title, body, legacy_path)
+                 VALUES (?, 'test-report', 'Test Report', ?,
+                         'reports/test-report.html')""",
+            (pid, content),
         )
         conn.commit()
         conn.close()

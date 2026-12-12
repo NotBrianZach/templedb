@@ -1073,11 +1073,53 @@ class VCSCommands(Command):
                         updated_at = datetime('now')
                 """, (file['file_id'], ws_hash, file_size, line_count), commit=False)
 
-        # Handle deleted files - remove from project_files and working_state
+        # Handle deleted files — tombstone the row, drop its content and
+        # staging. Deliberately a status flip rather than
+        # `DELETE FROM project_files`, which is what this did until
+        # 2026-12-11 and which destroys the only evidence that the path
+        # was ever deleted on purpose.
+        #
+        # Three separate consumers ask "was this deliberately deleted, or
+        # is it work nobody has committed?" and all three answer it the
+        # same way — compare the bytes on disk against the hash recorded
+        # at the last non-deleted commit, which they reach through the
+        # tombstoned project_files row:
+        #
+        #   WorkingStateDetector.detect_changes  (vcs status --refresh)
+        #   CheckoutRepository._split_deletion_debris  (admin checkout-gc)
+        #   CommitCommand._scan_changes  (templedb commit <workspace>)
+        #
+        # Hard-deleting the row left all three with nothing to compare
+        # and made a pre-deletion copy in a stale tree indistinguishable
+        # from a brand-new file. Two observed costs: checkout-gc printed
+        # a cp-and-commit recipe for `src/cli/commands/nixops4.py`, a
+        # module migration 130 retired (which is what forced the git
+        # fallback in _split_git_deletion_debris); and a workspace-diff
+        # commit run after a `file rm` + `vcs commit -p` re-added every
+        # file the deletion had just removed, reported as "Added".
+        #
+        # Safe because the two readers that must not see these rows
+        # already filter them out: get_files_for_project is
+        # status='active', so a tombstone never materialises, and
+        # _commit_added_file reactivates an existing row instead of
+        # inserting, so re-creating the path does not trip
+        # UNIQUE(project_id, file_path).
+        #
+        # Matches _commit_deleted_file in commit.py, which has tombstoned
+        # since it was written — these two paths disagreeing on what
+        # "deleted" means is the whole bug.
         deleted_files = [f for f in staged if f['state'] == 'deleted']
         if deleted_files:
             for file in deleted_files:
-                self.vcs_repo.execute("DELETE FROM project_files WHERE id = ?", (file['file_id'],), commit=False)
+                # History stays in vcs_file_states, written above.
+                self.vcs_repo.execute(
+                    "DELETE FROM file_contents WHERE file_id = ?",
+                    (file['file_id'],), commit=False)
+                self.vcs_repo.execute("""
+                    UPDATE project_files
+                       SET status = 'deleted', updated_at = datetime('now')
+                     WHERE id = ?
+                """, (file['file_id'],), commit=False)
                 self.vcs_repo.execute("""
                     DELETE FROM vcs_working_state
                     WHERE file_id = ? AND project_id = ? AND branch_id = ?

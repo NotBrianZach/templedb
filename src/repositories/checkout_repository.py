@@ -864,6 +864,26 @@ class CheckoutRepository(BaseRepository):
             result['verdict'] = self.TREE_STALE
         return result
 
+    def deletion_debris(self, project_id: int, root,
+                        paths: List[str]) -> List[str]:
+        """Which of `paths` are pre-deletion copies left in a stale tree.
+
+        The public half of _split_deletion_debris, for callers that want
+        only the debris and not the complement. `templedb commit` uses
+        it to keep a workspace-diff from re-adding files a deletion
+        already removed; gc uses the two-list form to decide whether a
+        tree still holds rescuable work.
+
+        Returns [] rather than raising — a caller that cannot classify
+        should proceed as though everything were genuine work, which is
+        the conservative half in both directions.
+        """
+        try:
+            return self._split_deletion_debris(project_id, root, paths)[1]
+        except Exception as e:
+            logger.debug("Could not classify deletion debris: %s", e)
+            return []
+
     def _split_deletion_debris(self, project_id: int, root,
                                untracked: List[str]):
         """Separate "not yet committed" from "deleted, and this tree is older".
@@ -892,6 +912,19 @@ class CheckoutRepository(BaseRepository):
         file unrescued work and printed a cp-and-commit recipe for
         resurrecting a module migration 130 retired, which is worse than
         saying nothing: it is confident, specific and wrong.
+
+        "Last commit that still had the file" is expressed as the newest
+        REAL content hash, not the newest `change_type <> 'deleted'` row,
+        and the difference is not cosmetic. A deletion row carries the
+        hash the deletion removed (`old_hash`), so for a file that was
+        never committed before it was deleted — everything written with
+        `file set`, which lands content without a commit — that row is
+        the ONLY record of its pre-deletion bytes. Filtering deletions
+        out left `last_hash` NULL for exactly those paths and called
+        every one of them work, which is how the first attempt at this
+        guard still let six `file set` files be re-added.
+        Both sentinels are excluded because either would compare against
+        a disk hash and never match: 'DELETED' (569 rows) and empty (29).
         """
         import hashlib
         from pathlib import Path
@@ -906,8 +939,11 @@ class CheckoutRepository(BaseRepository):
                            FROM vcs_file_states vfs
                            JOIN vcs_commits vc ON vc.id = vfs.commit_id
                           WHERE vfs.file_id = pf.id
-                            AND vfs.change_type <> 'deleted'
-                          ORDER BY vc.commit_timestamp DESC LIMIT 1
+                            AND vfs.content_hash IS NOT NULL
+                            AND vfs.content_hash <> ''
+                            AND vfs.content_hash <> 'DELETED'
+                          ORDER BY vc.commit_timestamp DESC,
+                                   vfs.commit_id DESC LIMIT 1
                        ) AS last_hash
                   FROM project_files pf
                  WHERE pf.project_id = ? AND pf.status <> 'active'

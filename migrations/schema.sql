@@ -1231,6 +1231,24 @@ CREATE TABLE IF NOT EXISTS graph_query_log (
     executed_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Every CLI invocation, from the one hook in cli/core.py's execute().
+-- graph_query_log above is the narrow ancestor: it covers 9 commands
+-- because it was built for frecency ranking, not usage history.
+-- Rationale and the derived queries: migrations/154_command_invocations.sql
+CREATE TABLE IF NOT EXISTS command_invocations (
+    id           INTEGER PRIMARY KEY,
+    command      TEXT NOT NULL,     -- resolved dotted key, e.g. 'vcs.commit'
+    args_json    TEXT,              -- non-default args, redacted + capped
+    project_slug TEXT,
+    exit_code    INTEGER,           -- 0 ok; returns/raises/sys.exit normalised
+    error_kind   TEXT,              -- exception class name, else NULL
+    duration_ms  INTEGER,
+    actor        TEXT,
+    host         TEXT,
+    session_id   INTEGER,           -- vcs_sessions row when resolvable
+    started_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS "handoff_notes" (
     id              INTEGER PRIMARY KEY,
 
@@ -4028,6 +4046,18 @@ CREATE INDEX IF NOT EXISTS idx_graph_query_log_project
 
 CREATE INDEX IF NOT EXISTS idx_graph_query_log_time
     ON graph_query_log(executed_at);
+
+CREATE INDEX IF NOT EXISTS idx_command_invocations_command
+    ON command_invocations(command, started_at);
+
+-- Partial: the failure queries are the point, and successes are ~99%.
+CREATE INDEX IF NOT EXISTS idx_command_invocations_failures
+    ON command_invocations(command, error_kind, started_at)
+    WHERE exit_code IS NOT 0;
+
+CREATE INDEX IF NOT EXISTS idx_command_invocations_session
+    ON command_invocations(session_id, started_at)
+    WHERE session_id IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_handoff_notes_broadcast
     ON handoff_notes(created_at DESC)

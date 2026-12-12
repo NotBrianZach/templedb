@@ -15,7 +15,31 @@ class TempleDBArgumentParser(argparse.ArgumentParser):
     """Custom ArgumentParser with better error messages"""
 
     def error(self, message):
-        """Override error to provide did-you-mean suggestions"""
+        """Override error to provide did-you-mean suggestions.
+
+        This is the highest-traffic explanatory surface in the CLI: it
+        fires on every mistyped subcommand at every depth, across all
+        463 commands. It used to answer with the valid choices already
+        parsed into a local variable and print none of them --
+        `templedb doctor list` had ['entities', 'history'] in scope and
+        said only "Available commands: ./templedb --help". Two separate
+        failures in four lines:
+
+          * the choices were discarded, so the one question the user
+            has ("then what IS valid here?") went unanswered while the
+            answer sat in a local; and
+          * `./templedb` does not exist. The CLI is installed by
+            home-manager at ~/.nix-profile/bin/templedb and there has
+            never been a launcher at the repo root -- see
+            templedb_command() at the foot of this module, which exists
+            because that path is not derivable from __file__. So the
+            remedy offered to a confused user was a command that fails.
+
+        Both are fixed by using what is already here: `choices` for the
+        listing, and self.prog -- which argparse maintains as the real
+        invocation path, including the subcommand chain, so a failure
+        under `templedb doctor` says "templedb doctor".
+        """
         # Check if this is an invalid choice error
         if 'invalid choice:' in message and 'choose from' in message:
             # Extract the invalid command
@@ -27,7 +51,9 @@ class TempleDBArgumentParser(argparse.ArgumentParser):
                 match_choices = re.search(r'choose from (.+)\)', message)
                 if match_choices:
                     choices_str = match_choices.group(1)
-                    choices = [c.strip() for c in choices_str.split(',')]
+                    choices = [c.strip().strip("'\"") for c
+                               in choices_str.split(',')]
+                    choices = [c for c in choices if c]
 
                     from cli.help_utils import did_you_mean
                     suggestions = did_you_mean(invalid_cmd, choices)
@@ -37,17 +63,49 @@ class TempleDBArgumentParser(argparse.ArgumentParser):
                     if suggestions:
                         sys.stderr.write("💡 Did you mean?\n")
                         for suggestion in suggestions:
-                            sys.stderr.write(f"   ./templedb {suggestion}\n")
+                            sys.stderr.write(
+                                f"   {self.prog} {suggestion}\n")
                         sys.stderr.write("\n")
 
-                    sys.stderr.write("📚 Available commands:\n")
-                    sys.stderr.write("   ./templedb --help\n\n")
+                    if choices:
+                        import textwrap
+                        sys.stderr.write(f"📚 {self.prog} accepts:\n")
+                        # Wrapped rather than one-per-line: the
+                        # top-level parser has 45 choices and a 45-line
+                        # error buries the did-you-mean above it.
+                        for line in textwrap.wrap(
+                                '  '.join(sorted(choices)), width=72):
+                            sys.stderr.write(f"   {line}\n")
+                        sys.stderr.write("\n")
+
+                    sys.stderr.write(
+                        f"Run '{self.prog} --help' for details.\n")
                     self.exit(2)
 
         # Default error handling
         self.print_usage(sys.stderr)
         sys.stderr.write(f'{self.prog}: error: {message}\n')
         self.exit(2)
+
+    def format_help(self):
+        """Render help, building the epilog from the live parser tree.
+
+        Deferred to format_help time because __init__ runs before any
+        command registers -- which is precisely why the old literal
+        epilog could not have been correct, and why generating it is not
+        just tidier but the only way to make it track the tree.
+
+        Failure here degrades to whatever epilog is already set rather
+        than taking down `--help`, which would be a strictly worse
+        outcome than a stale listing.
+        """
+        builder = getattr(self, 'epilog_builder', None)
+        if builder is not None:
+            try:
+                self.epilog = builder()
+            except Exception:
+                pass
+        return super().format_help()
 
 
 def walk_subcommand_chain(args) -> list:
@@ -100,6 +158,119 @@ def walk_subcommand_chain(args) -> list:
     return parts
 
 
+# Which group each top-level noun is listed under in `templedb --help`.
+#
+# This replaced a hand-written epilog string that had rotted badly: it
+# listed 18 of the 45 registered top-level groups, and the 27 it omitted
+# included `summary` -- which CLAUDE.md calls the authoritative health
+# view -- along with the ENTIRE entity-graph layer (entity, ingest,
+# doctor, provenance, reconcile, source, intent, report, claims,
+# hygiene, tool). A user reading the curated block concluded the entity
+# graph did not exist.
+#
+# It rotted for a structural reason, not a careless one: the epilog was
+# a literal passed to add_parser() in __init__, so it was written before
+# any command registered and could not consult them even in principle.
+# Nothing connected it to the parser tree and nothing asserted it was
+# complete, so every command added after it was written was invisible by
+# default.
+#
+# Two choices keep that from recurring:
+#
+#   1. Only the GROUPING lives here. Help text is read from each
+#      parser's own registered `help=`, so there is exactly one copy of
+#      it and it cannot drift.
+#   2. Anything not named here still renders, under "Other". Omission
+#      is impossible by construction -- the worst an un-grouped command
+#      gets is a poor neighbourhood. The help_groups_cover_all_commands
+#      invariant then flags it so "Other" does not become a dumping
+#      ground.
+#
+# Order is display order. Within a group, declaration order.
+COMMAND_GROUPS: Dict[str, tuple] = {
+    'Projects & Code': (
+        'project', 'vcs', 'file', 'edit', 'commit', 'source',
+        'search', 'graph', 'publish', 'merge',
+    ),
+    'Environment & Secrets': ('env', 'var'),
+    'Deployment': ('deploy', 'build', 'push', 'validate', 'reload'),
+    'NixOS & Nix': ('nixos', 'config', 'nix', 'config-ast', 'ast'),
+    'Storage & Sync': ('storage', 'sync'),
+    'Entity graph & provenance': (
+        'entity', 'ingest', 'provenance', 'intent', 'report', 'reports',
+        'claims', 'hygiene', 'tool', 'device',
+    ),
+    'Health & Diagnostics': ('summary', 'status', 'doctor', 'reconcile'),
+    'AI & Collaboration': ('ai', 'handoff'),
+    'Admin & Interfaces': ('admin', 'gui', 'domain', 'tutorial', 'dev'),
+}
+
+
+def _registered_top_level(parser) -> Dict[str, str]:
+    """Map {top-level command name: its registered help} from a parser.
+
+    Reads _choices_actions rather than the choices dict because argparse
+    keeps `help=` there (the same quirk that emptied `admin schema` for
+    422 commands -- see docs/CLI_SURFACE.md), and because proper
+    argparse aliases share one pseudo-action. That means `config list`
+    / `config ls` appear once here rather than twice, which is what we
+    want for a listing.
+    """
+    found: Dict[str, str] = {}
+    for action in getattr(parser, '_actions', []):
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        for pseudo in getattr(action, '_choices_actions', []):
+            name = pseudo.dest
+            if name:
+                found[name] = (pseudo.help or '').strip()
+    return found
+
+
+def build_command_groups_epilog(parser, width: int = 78) -> str:
+    """Render the `command groups:` help block from the live parser tree."""
+    import textwrap
+
+    registered = _registered_top_level(parser)
+    if not registered:
+        return ''
+
+    grouped = {g: [n for n in names if n in registered]
+               for g, names in COMMAND_GROUPS.items()}
+    claimed = {n for names in COMMAND_GROUPS.values() for n in names}
+    leftover = sorted(n for n in registered if n not in claimed)
+    if leftover:
+        grouped['Other'] = leftover
+
+    name_col = max((len(n) for n in registered), default=0) + 2
+    indent = 4
+    help_width = max(24, width - indent - name_col)
+
+    lines = ['', 'command groups:']
+    for group, names in grouped.items():
+        if not names:
+            continue
+        lines.append('')
+        lines.append(f'  {group}')
+        for name in names:
+            help_text = registered[name]
+            # Collapse to one line. Several commands carry multi-
+            # sentence help (config-ast's INCOMPLETE MIGRATION note is
+            # three lines on its own) and a listing is an index, not the
+            # documentation -- `<command> --help` is.
+            first = ' '.join(help_text.split())
+            if len(first) > help_width:
+                first = textwrap.shorten(first, width=help_width,
+                                         placeholder='…')
+            lines.append(f'{" " * indent}{name:<{name_col}}{first}')
+
+    lines.append('')
+    lines.append(f"Use 'templedb <command> --help' for details on any "
+                 f"command. {len(registered)} groups registered.")
+    lines.append('')
+    return '\n'.join(lines)
+
+
 class TempleDBCLI:
     """
     Unified CLI for TempleDB using argparse.
@@ -112,63 +283,7 @@ class TempleDBCLI:
         self.parser = TempleDBArgumentParser(
             prog="templedb",
             description="TempleDB - Database-native project management",
-            epilog="""
-command groups:
-
-  Projects & Code
-    project            Import, list, show, sync, checkout projects
-    vcs                Version control (status, add, commit, log, diff, branch, merge)
-    file               File management commands
-    search             Search files, content, and natural language queries
-    graph              Knowledge graph (search, who-uses, deps, callers)
-    publish            Commit + materialize + push to mirrors
-
-  Environment & Secrets
-    env                Nix environments, variables, secrets, keys, direnv
-                         env enter|list|new|generate|detect
-                         env var set|get|list|export|edit|unset|tag
-                         env secret set|get|list|delete|export|share-key
-                         env key add|list|info|test|enable|disable
-                         env direnv generate|diff|verify
-
-  Deployment
-    deploy             Deploy projects (run, status, history, rollback, shell, exec)
-                         deploy targets add|list|show|update|remove
-                         deploy migration list|show|status|history
-
-  NixOS
-    nixos              Generate modules, rebuild, doctor, dotfiles
-    config             Manage configuration symlinks (link, unlink, verify)
-
-  Storage & Sync
-    storage            Backup, cathedral, blob management
-                         storage backup local|restore|cloud|gcs
-                         storage cathedral export|import|inspect|verify
-                         storage blob status|verify|list|migrate
-                         sync network setup|status|connect|sync-all
-
-  AI Integration
-    ai                 Claude Code, vibe coding, prompts, MCP
-                         ai claude launch|hook|setup|status
-                         ai vibe start
-                         ai prompt list|show|create|render
-                         ai mcp serve
-
-  Admin
-    admin              System status, database, cache, schema, bootstrap
-                         admin status|db|cache|schema|bootstrap|gitserver
-
-  Other
-    gui                Launch web GUI dashboard
-    domain             DNS and domain management
-    tutorial           Interactive tutorials and onboarding
-    dev                Local development server
-    merge              Merge changes from external sources
-
-  Top-level aliases: status, edit, commit, publish, build, push, bootstrap
-
-Use 'templedb <command> --help' for details on any command.
-""",
+            epilog="",   # built lazily; see format_help() above
             formatter_class=argparse.RawDescriptionHelpFormatter
         )
         self.parser.add_argument('--version', action='version', version=f'TempleDB {__version__}')
@@ -177,6 +292,10 @@ Use 'templedb <command> --help' for details on any command.
         self.parser.add_argument('-C', dest='project_dir', metavar='PATH',
                                 help='Run as if templedb was started in PATH instead of CWD')
         self.subparsers = self.parser.add_subparsers(dest="command")
+
+        # Resolved on each --help from whatever has registered by then.
+        self.parser.epilog_builder = (
+            lambda: build_command_groups_epilog(self.parser))
 
         # Command registry: maps command names to handler functions
         self.commands: Dict[str, Callable] = {}
@@ -279,6 +398,7 @@ Use 'templedb <command> --help' for details on any command.
 
             try:
                 # Determine which command to run
+                resolved_key = args.command
                 if args.command and '.' in args.command:
                     # Direct subcommand
                     handler = self.commands.get(args.command)
@@ -291,6 +411,7 @@ Use 'templedb <command> --help' for details on any command.
                         key = ".".join(parts[:i])
                         handler = self.commands.get(key)
                         if handler is not None:
+                            resolved_key = key
                             break
 
                 if handler is None:
@@ -300,11 +421,58 @@ Use 'templedb <command> --help' for details on any command.
                     show_command_not_found(args.command, available_commands)
                     return 1
 
-                # Execute the command
-                result = handler(args)
+                # Execute the command, recording that it ran.
+                #
+                # This is the single dispatch point for all 463 commands
+                # and the only hook site for command_invocations. The
+                # resolved_key above is the dotted path the registry
+                # matched, so alias spellings aggregate -- see the
+                # migration.
+                #
+                # Handlers signal failure three ways and the log is only
+                # useful if all three normalise:
+                #
+                #   return non-zero  the house style for a refusal
+                #   raise            caught by execute()'s outer handler
+                #   sys.exit(1)      get_project_or_exit() and ~50 other
+                #                    sites, and NOT an Exception -- a
+                #                    plain `except Exception` here would
+                #                    have missed the single most common
+                #                    real-world failure in the CLI
+                #
+                # Hence BaseException, which also gets KeyboardInterrupt
+                # (a Ctrl-C on a slow command is a signal about that
+                # command). The handler is re-raised untouched; this
+                # observes, it does not intervene.
+                import time
+                from cli.invocation_log import log_invocation
 
-                # Return exit code (0 if None)
-                return result if result is not None else 0
+                started = time.monotonic()
+                exit_code: Optional[int] = None
+                error_kind: Optional[str] = None
+                try:
+                    result = handler(args)
+                    exit_code = result if result is not None else 0
+                    # Return exit code (0 if None)
+                    return exit_code
+                except BaseException as exc:
+                    if isinstance(exc, SystemExit):
+                        code = exc.code
+                        exit_code = (code if isinstance(code, int)
+                                     else (0 if code is None else 1))
+                    else:
+                        error_kind = type(exc).__name__
+                        exit_code = (130 if isinstance(exc, KeyboardInterrupt)
+                                     else 1)
+                    raise
+                finally:
+                    log_invocation(
+                        command=resolved_key,
+                        args=args,
+                        exit_code=exit_code,
+                        error_kind=error_kind,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
 
             finally:
                 # Restore original directory

@@ -249,6 +249,25 @@ class CommitCommand:
             logger.info("Scanning workspace for changes...")
             changes = self._scan_changes(project['id'], workspace_dir)
 
+            # Reported before the nothing-to-commit exit, not with the
+            # change lists below: suppressing every addition is exactly
+            # the case that reaches that exit, and "No changes to commit"
+            # on its own would be the silent swallow this guard exists to
+            # replace.
+            debris = getattr(self, '_deletion_debris', [])
+            if debris:
+                print(f"⚠ {len(debris)} file(s) in {workspace_dir} were "
+                      f"already deleted from the database and are NOT being "
+                      f"re-added:")
+                for path in debris[:10]:
+                    print(f"    {path}")
+                if len(debris) > 10:
+                    print(f"    … and {len(debris) - 10} more")
+                print("  This tree predates the deletion and still holds the "
+                      "pre-deletion copy. If you meant to bring one back, "
+                      "`templedb file set <slug> <path>` takes a path "
+                      "instead of scanning.")
+
             # Check if there are any changes
             total_changes = len(changes['added']) + len(changes['modified']) + len(changes['deleted'])
 
@@ -686,6 +705,9 @@ class CommitCommand:
         """Scan workspace and detect changes"""
         changes = {'added': [], 'modified': [], 'deleted': []}
 
+        # Reset per scan, not per instance: publish calls commit twice.
+        self._deletion_debris = []
+
         # Get current database state
         db_files = self.file_repo.get_files_for_project(project_id, include_content=False)
 
@@ -851,7 +873,45 @@ class CommitCommand:
                 old_hash=file_info['content_hash']
             ))
 
+        # The mirror of the two guards above, for the opposite direction.
+        # Those keep a stale tree from inventing DELETIONS; this keeps one
+        # from inventing ADDITIONS.
+        #
+        # A path with no active project_files row reads as 'added' a few
+        # hundred lines up, and that conflates two opposite things: a new
+        # file nobody has committed, and a file a deletion already removed
+        # whose pre-deletion copy is still sitting in this tree. Observed
+        # 2026-12-11: `file rm` + `vcs commit -p` deleted six files, and
+        # the very next workspace-diff commit re-added all six — reported
+        # as "Added: 6 files", which reads exactly like ordinary new work.
+        #
+        # Same discriminator as everywhere else: bytes on disk equal to
+        # the bytes at the last non-deleted commit mean nothing was
+        # written after the deletion, so there is nothing here to keep.
+        # Bytes that DIFFER are someone writing the file again and stay
+        # in 'added' — see test_a_rewritten_file_is_still_resurrected.
+        self._drop_deletion_debris(project_id, workspace_dir, changes)
+
         return changes
+
+    def _drop_deletion_debris(self, project_id: int, workspace_dir,
+                              changes: Dict[str, List[FileChange]]) -> None:
+        """Remove pre-deletion debris from `changes['added']`, in place.
+
+        Split out of _scan_changes to be reachable in a test without a
+        scanner, a workspace and a populated project. Records what it
+        dropped on `self._deletion_debris` for commit() to report.
+        """
+        if not changes['added']:
+            return
+        debris = set(self.checkout_repo.deletion_debris(
+            project_id, workspace_dir,
+            [c.file_path for c in changes['added']]))
+        if not debris:
+            return
+        changes['added'] = [c for c in changes['added']
+                            if c.file_path not in debris]
+        self._deletion_debris = sorted(debris)
 
     def _commit_added_file(self, project_id: int, commit_id: int, change: FileChange):
         """Commit an added file"""

@@ -298,10 +298,21 @@ def _dev_mode_staleness_banner():
         pass
 
 
-def main():
-    """Main CLI entry point"""
-    _dev_mode_staleness_banner()
+def register_all():
+    """Register every command module onto the global parser.
 
+    Extracted from main() to give the CLI's own invariants a seam.
+    cli_help_is_populated and help_groups_cover_all_commands both read
+    `cli.core.cli.parser`, which is EMPTY until something registers.
+    That is harmless in production -- doctor runs inside main(), after
+    this -- but it meant neither check could be exercised from a test
+    without duplicating the list below, and a drifting duplicate of the
+    registration list would defeat the purpose of having the checks at
+    all.
+
+    Idempotent it is NOT: argparse raises on a duplicate subparser
+    name, so callers that may run twice must guard. main() runs once.
+    """
     # Register all command modules — primary hierarchy
     dev.register(cli)
     project.register(cli)
@@ -362,6 +373,12 @@ def main():
 
     # Simplified top-level commands
     _register_top_level_aliases()
+
+
+def main():
+    """Main CLI entry point"""
+    _dev_mode_staleness_banner()
+    register_all()
 
     # Execute
     exit_code = cli.execute()
