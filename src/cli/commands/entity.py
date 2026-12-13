@@ -3404,30 +3404,72 @@ WantedBy=timers.target
         For now we don't preserve those — the archive holds
         *observations* (changes), not the current state. Commit
         entities themselves live in entities table which never
-        gets touched by this GC."""
+        gets touched by this GC.
+
+        **Authority changes are never pruned, at any age.** A row where
+        prior_source_authority differs from source_authority is the only
+        record that two adapters collided over one external_ref and the
+        second overwrote the first's claim — the thing
+        `authority_claims_are_stable` reads, and the thing
+        `graph observations` says it can answer ("was this entity ever
+        attributed to a different authority?"). There is exactly one such
+        row in 38,701 (Machine/zMothership2, 2026-10-07), so the
+        retention costs nothing and its absence cost the only evidence
+        that the hazard is real. The suggested 90-day default would have
+        erased it 23 days from the day this was written.
+
+        Each sweep writes an `archive_sweeps` row. `entity_deletions`
+        already makes this argument for entities -- "a gap in this table
+        next to a drop in counts therefore means 'not deleted through
+        the CLI'" -- and an unlogged DELETE here left a gap in an
+        append-only history indistinguishable from an absence of events."""
         from db_utils import execute, query_one
         cutoff_days = int(args.older_than_days)
         pre = query_one(
             "SELECT COUNT(*) AS n FROM observations_archive"
         )['n']
+        # One predicate, used by both the dry run and the delete, so the
+        # two can never disagree about what would go.
+        where = ("""WHERE observed_at < datetime('now', ?)
+                      AND prior_source_authority IS source_authority""")
         if args.dry_run:
             row = query_one(
-                """SELECT COUNT(*) AS n FROM observations_archive
-                    WHERE observed_at < datetime('now', ?)""",
+                f"SELECT COUNT(*) AS n FROM observations_archive {where}",
                 (f"-{cutoff_days} days",),
             )
+            kept = query_one(
+                """SELECT COUNT(*) AS n FROM observations_archive
+                    WHERE observed_at < datetime('now', ?)
+                      AND prior_source_authority IS NOT source_authority""",
+                (f"-{cutoff_days} days",),
+            )['n']
             print(f"Would delete {row['n']} rows "
                   f"(of {pre} total) older than {cutoff_days} days")
+            if kept:
+                print(f"  keeping {kept} authority-change row(s) regardless "
+                      f"of age — they are the only record of an adapter "
+                      f"collision")
             return 0
         execute(
-            """DELETE FROM observations_archive
-                WHERE observed_at < datetime('now', ?)""",
+            f"DELETE FROM observations_archive {where}",
             (f"-{cutoff_days} days",),
         )
         post = query_one(
             "SELECT COUNT(*) AS n FROM observations_archive"
         )['n']
         deleted = pre - post
+        try:
+            execute(
+                """INSERT INTO archive_sweeps
+                       (cutoff_days, rows_before, rows_removed, rows_after)
+                     VALUES (?, ?, ?, ?)""",
+                (cutoff_days, pre, deleted, post),
+            )
+        except Exception as e:
+            # Losing the accounting is bad but losing it silently is the
+            # bug; a sweep that cannot be accounted for must say so.
+            logger.warning("archive sweep removed %d rows but could not be "
+                           "recorded in archive_sweeps: %s", deleted, e)
         print(f"✓ Deleted {deleted} rows from observations_archive "
               f"(pre {pre} → post {post})")
         return 0
@@ -3757,7 +3799,35 @@ WantedBy=timers.target
         we expect to hold, and reports when it doesn't. Read-only:
         never mutates the graph, just reports drift.
         """
-        checks = [
+        checks = self._checks()
+        if args.check:
+            checks = [c for c in checks if c[0] == args.check]
+            if not checks:
+                logger.error(f"Unknown check: {args.check}")
+                return 1
+        return self._run_checks(checks)
+
+    # The roster, as data. Split out of doctor_entities so `summary` can
+    # ask which checks EXIST without running any of them.
+    #
+    # Before this, summary derived its roster from
+    # `SELECT ... FROM invariant_checks GROUP BY check_name`, i.e. from
+    # what had ever been recorded rather than from what exists. A renamed
+    # check therefore lingered forever: commit_hash_case_is_unambiguous
+    # was replaced by commit_hash_is_canonical, and its last result ('ok',
+    # 2026-10-06) kept being counted as a passing invariant and — because
+    # the pane dates itself by its oldest per-check result — kept the
+    # "stalest 67d ago" warning permanently lit.
+    #
+    # Deliberately NOT paired with a `recorded_checks_still_exist`
+    # invariant. Retiring a check is a legitimate act, not drift, and an
+    # invariant that goes red the moment someone renames one would be a
+    # permanent red for a non-problem — the exact anti-pattern
+    # file_states_have_recoverable_content was baselined to escape.
+    # Making the roster authoritative is a structural fix; a check would
+    # only be a recurring reminder to clean up after it.
+    def _checks(self):
+        return [
             ('edit_intent_applied_to_valid_commit',
              self._check_intent_applied_valid),
             ('every_edit_intent_has_entity',
@@ -3853,8 +3923,8 @@ WantedBy=timers.target
              self._check_file_states_have_recoverable_content),
             ('active_files_have_current_content',
              self._check_active_files_have_current_content),
-            ('symbol_refs_are_authority_disjoint',
-             self._check_symbol_refs_are_authority_disjoint),
+            ('authority_claims_are_stable',
+             self._check_authority_claims_are_stable),
             ('machines_with_generations_are_registered',
              self._check_machines_with_generations_are_registered),
             ('generation_log_covers_profile_links',
@@ -3874,12 +3944,27 @@ WantedBy=timers.target
              self._check_read_handoffs_are_acked),
             ('active_sessions_have_live_processes',
              self._check_active_sessions_have_live_processes),
+            # ── revision-scope invariants ────────────────────────────
+            #
+            # Three ways an observation gets attached to a revision it
+            # did not observe. Migration 107 split "a session's private
+            # tip" from "the shared branch head"; nothing checked that
+            # the split held, and it did not.
+            ('branch_heads_are_published',
+             self._check_branch_heads_are_published),
+            ('session_bases_are_not_self_owned',
+             self._check_session_bases_are_not_self_owned),
+            ('commit_project_matches_branch_project',
+             self._check_commit_project_matches_branch_project),
         ]
-        if args.check:
-            checks = [c for c in checks if c[0] == args.check]
-            if not checks:
-                logger.error(f"Unknown check: {args.check}")
-                return 1
+
+    # Names only. `summary` needs the roster without constructing the
+    # bound methods or touching the database.
+    @property
+    def CHECK_NAMES(self):
+        return [name for name, _fn in self._checks()]
+
+    def _run_checks(self, checks) -> int:
         import json, time
         from db_utils import execute
         # Scope for the claims these runs assert. Resolved once, before
@@ -3927,6 +4012,16 @@ WantedBy=timers.target
                 logger.debug(f"invariant_checks record failed: {e}")
             if status == 'ok':
                 self._assert_invariant_claim(claim_scope, name, check_row_id)
+            elif status == 'violated':
+                # A claim asserted while this check was passing survives
+                # it failing, because both are scoped to the same commit
+                # and HEAD moves far more slowly than doctor runs. Give
+                # the claim its defeater rather than leaving it standing.
+                # 'error' is deliberately excluded: a check that could
+                # not run is not contrary evidence, the same reasoning
+                # _reconcile_invariant uses for refusing to settle on it.
+                self._undercut_invariant_claim(claim_scope, name,
+                                               check_row_id, issues)
             self._reconcile_invariant(name, status, issues, check_row_id)
             problems.extend(issues)
         return 0 if not problems else 1
@@ -4003,15 +4098,48 @@ WantedBy=timers.target
             logger.debug(f"claim scope unresolved: {e}")
             return None
 
-    def _assert_invariant_claim(self, scope, check_name, check_row_id):
+    @staticmethod
+    def _invariant_evidence_hash(status, issue_count, issues, note):
+        """Fingerprint of what this check actually observed.
+
+        `claim_evidence.evidence_hash` is declared as "captured at
+        assertion time … a mismatch means the evidence moved under the
+        claim", and every one of the 11,698 rows written before this was
+        NULL. That is not free: phase 2's first honest answer for a claim
+        with no fingerprint is `unverifiable`, so the cost of leaving it
+        empty compounds with every claim asserted. An InvariantCheck row
+        has no content hash of its own, so hash the verdict — status,
+        count, and the sampled issues — which is exactly the thing a
+        re-check must still agree with.
+        """
+        # Both imported locally: entity.py has no module-level `json`
+        # (only posixpath, re, sys, Path), and the first version of this
+        # method relied on one. It raised NameError, the best-effort
+        # `except Exception` in _assert_invariant_claim swallowed it, and
+        # claims silently stopped being asserted at all — the same
+        # shape of failure this whole changeset is about, committed
+        # while writing the fix for it. Caught by the regression test.
+        import hashlib
+        import json as _json
+        payload = _json.dumps(
+            {"status": status, "issue_count": int(issue_count),
+             "issues": issues[:20] if issues else None, "note": note},
+            sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _assert_invariant_claim(self, scope, check_name, check_row_id,
+                                issue_count=0, note=None):
         """Record 'invariant <name> holds' at the observed revision.
 
-        Only on 'ok', matching claims_service's doctrine: a claim is a
-        positive proposition the system will stand behind, and a
-        violated check is already recorded in invariant_checks as
-        evidence — it just does not produce a claim. The absence of a
-        claim for a revision is therefore meaningful, which is the
-        whole point of scoping claims to a commit.
+        Only on 'ok': a claim is a positive proposition the system will
+        stand behind, so there is no "the invariant fails" claim to
+        make. What a violated run produces instead is an `undercuts`
+        edge on whatever claim already exists at this revision — see
+        `_undercut_invariant_claim`. The pair is what makes "the absence
+        of a claim for a revision is meaningful" true; on its own this
+        method only made it *sound* true, because the claim it wrote
+        while the check passed outlived the check failing at the same
+        commit.
 
         Best-effort throughout. Doctor is diagnostic; a claims failure
         must never change what it reports.
@@ -4023,7 +4151,10 @@ WantedBy=timers.target
             from services import claims_service
             if not claims_service.ready():
                 return
-            evidence = ([{"kind": "InvariantCheck", "ref": str(check_row_id)}]
+            evidence = ([{"kind": "InvariantCheck",
+                          "ref": str(check_row_id),
+                          "hash": self._invariant_evidence_hash(
+                              'ok', issue_count, None, note)}]
                         if check_row_id else [])
             claims_service.assert_claim(
                 project_id=project_id,
@@ -4037,7 +4168,50 @@ WantedBy=timers.target
                 evidence=evidence,
             )
         except Exception as e:
-            logger.debug(f"claim assertion skipped for {check_name}: {e}")
+            # Warning, not debug, for the reason _reconcile_invariant
+            # gives for the same choice: a claims path that silently
+            # stops recording is invisible work. Proven the hard way
+            # while writing this changeset — the first version of
+            # _invariant_evidence_hash raised NameError on a missing
+            # `json` import, this handler swallowed it at debug level,
+            # and doctor went on reporting ✓ for every check while
+            # asserting nothing at all. Doctor's exit status is still
+            # unaffected; only the volume of the complaint changed.
+            logger.warning("claim assertion skipped for %s: %s",
+                           check_name, e)
+
+    def _undercut_invariant_claim(self, scope, check_name, check_row_id,
+                                  issues):
+        """Attach this violated run to the claim that says it holds.
+
+        No-ops when no such claim exists, which is the common case: most
+        violated checks never passed at this revision in the first
+        place. The case it exists for is the one that was wrong —
+        ok at 17:12, violated at 18:15, same commit, claim untouched.
+        """
+        if not scope or not check_row_id:
+            return
+        project_id, commit_id = scope
+        try:
+            from services import claims_service
+            if not claims_service.ready():
+                return
+            claims_service.undercut_claim(
+                project_id=project_id,
+                commit_id=commit_id,
+                statement=f"invariant {check_name} holds",
+                evidence=[{"kind": "InvariantCheck",
+                           "ref": str(check_row_id),
+                           "hash": self._invariant_evidence_hash(
+                               'violated', len(issues), issues, None)}],
+            )
+        except Exception as e:
+            # Louder than its sibling earns: failing to attach a
+            # defeater leaves a claim asserting something the system has
+            # just observed to be false, which is worse than never
+            # having asserted it.
+            logger.warning("claim undercut skipped for %s: %s",
+                           check_name, e)
 
     def doctor_history(self, args) -> int:
         """Print the recent history of invariant check results.
@@ -4486,30 +4660,208 @@ WantedBy=timers.target
             f"status='deleted' if the file is gone, or store its content"
             for r in rows]
 
-    def _check_symbol_refs_are_authority_disjoint(self):
-        """Invariant: no Symbol external_ref is claimed by two authorities.
+    def _check_branch_heads_are_published(self):
+        """Invariant: a branch head names a commit in the published view.
 
-        `entities` is UNIQUE(kind, external_ref) with no
-        source_authority in the key, and two adapters write Symbol:
-        python (5,215) and scip-typescript (15,821). Nothing in the
-        schema stops them colliding, so whichever ingests second wins
-        and silently relabels the other's node.
+        Migration 107 defines the published view as
+        `vcs_commits WHERE session_id IS NULL` and specifies publish as
+        the only thing that advances the shared head. The
+        `update_branch_head_on_commit` trigger does not know that: it
+        fires AFTER INSERT ON vcs_commits unconditionally, with no
+        ancestry test and no session test, so a session's first private
+        commit installs itself as the shared head immediately.
 
-        In practice they are disjoint, and for a structural reason
-        worth recording: both encode refs as
-        `<project>:<path>:<symbol>`, and the path carries the file
-        extension, so a collision needs the same project, same path
-        and same symbol from a .py and a .ts at once. Measured 0 on
-        2026-10-07 across 21,036 Symbols.
+        Measured 2026-12-13: 208 of 2,224 commits were still private,
+        and two projects' branch head was a private commit of a session
+        that had ended months earlier — templedb-backup-service (session
+        917, ended 2026-09-25) and armat-sur (session 1338, ended
+        2026-11-21), the latter with no published commits at all. Its
+        published view is empty and it still has a HEAD.
 
-        That is why this is a check rather than a re-encoding. Folding
-        source_authority into the ref would invalidate 21k external_refs
-        and every relation pointing at them to fix a collision that
-        does not occur -- but the property is currently an accident of
-        two adapters' conventions, with nothing asserting it. Now
-        something does, so the day a third adapter picks a different
-        encoding it surfaces immediately instead of quietly overwriting
-        nodes.
+        A session that dies mid-work therefore leaves its tip installed
+        as everyone's HEAD, and nothing noticed: checkout-gc judges
+        trees, `vcs session gc` judges sessions, and no invariant judged
+        this. Reports rather than repairs, because the two remedies
+        (publish the tip, or end-and-reconcile the session) differ in
+        what they assert about work nobody has looked at in two months.
+        """
+        from db_utils import query_all
+        rows = query_all(
+            """SELECT p.slug, b.branch_name,
+                      substr(c.commit_hash, 1, 12) AS hash,
+                      c.commit_timestamp,
+                      s.id AS sid, s.name AS sname, s.ended_at
+                 FROM vcs_branches b
+                 JOIN projects    p ON p.id = b.project_id
+                 JOIN vcs_commits c ON c.id = b.head_commit_id
+                 LEFT JOIN vcs_sessions s ON s.id = c.session_id
+                WHERE c.session_id IS NOT NULL
+                ORDER BY c.commit_timestamp""")
+        return [
+            f"{r['slug']}/{r['branch_name']}: head {r['hash']} "
+            f"({r['commit_timestamp'][:10]}) is still owned by session "
+            f"#{r['sid']} ({r['sname']}"
+            f"{', ended ' + r['ended_at'][:10] if r['ended_at'] else ', active'})"
+            f" — it is not in the published view, so other sessions are "
+            f"building on work that was never published. Publish it "
+            f"(`templedb publish run {r['slug']}`) or reconcile the session"
+            for r in rows]
+
+    def _check_session_bases_are_not_self_owned(self):
+        """Invariant: a session's fork point is not its own commit.
+
+        `vcs_session_heads.base_commit_id` is specified as "the shared
+        HEAD it forked from" and is the only record of what a session's
+        work was built on. For agent/intent — originator authorities, so
+        nothing upstream holds the fact — losing it loses it for good.
+
+        It was written wrong on every row until 2026-12-13.
+        `commit.py` seeded it from `vcs_branches.head_commit_id` AFTER
+        calling create_commit, by which point
+        update_branch_head_on_commit had already moved that head to the
+        commit just made, so the "shared HEAD at session start" recorded
+        was the session's own first commit. 103 of 109 rows carry that
+        value; the 6 that read clean do so only because a later publish
+        cleared the base commit's session_id.
+
+        The second consequence is the one that cost work:
+        publish_session_head's CAS is `WHERE head_commit_id IS
+        <base_commit_id>`, so for a multi-commit session it matched
+        nothing and publish reported 'diverged' — blaming a race — when
+        no other session had touched the branch. That is the
+        stranded-commits failure reconcile_session_head was written to
+        work around, and the root cause was the base, not a race.
+
+        Rows written before the fix stay wrong; migration 155 does not
+        backfill them, because the honest reconstruction (the first
+        commit's parent, via vcs_commit_parents) is only available for
+        sessions that published, and guessing the rest would manufacture
+        exactly the unearned provenance this check exists to catch.
+        """
+        from db_utils import query_all
+        rows = query_all(
+            """SELECT sh.id, sh.session_id, s.name AS sname,
+                      p.slug, b.branch_name, sh.updated_at
+                 FROM vcs_session_heads sh
+                 JOIN vcs_commits  bc ON bc.id = sh.base_commit_id
+                 JOIN vcs_branches b  ON b.id  = sh.branch_id
+                 JOIN projects     p  ON p.id  = b.project_id
+                 LEFT JOIN vcs_sessions s ON s.id = sh.session_id
+                WHERE bc.session_id = sh.session_id
+                ORDER BY sh.updated_at DESC
+                LIMIT 20""")
+        return [
+            f"vcs_session_heads #{r['id']} ({r['slug']}/{r['branch_name']}, "
+            f"session #{r['session_id']} {r['sname'] or ''}): base_commit_id "
+            f"names a commit this session made, so the fork point was never "
+            f"recorded — publish will report a false divergence if the "
+            f"session has more than one commit"
+            for r in rows]
+
+    def _check_commit_project_matches_branch_project(self):
+        """Invariant: a commit's project agrees with its branch's project.
+
+        `vcs_commits` carries both `project_id` and `branch_id`, and
+        `vcs_branches` carries `project_id` too, so the project of a
+        commit is derivable two ways. Nothing enforced that they agree.
+
+        Not hypothetical bookkeeping: claims_service resolves a commit's
+        slug through vcs_branches while coverage() resolves it through
+        vcs_commits.project_id, and the comment at `_mirror_to_graph`
+        says explicitly that joining the other way "would build a
+        different ref on any project where the two disagree, and
+        silently duplicate the entity". The code anticipates the
+        divergence and routes around it; this asserts it does not
+        happen, so the workaround can eventually go.
+
+        Clean as of 2026-12-13 across 2,224 commits.
+        """
+        from db_utils import query_all
+        rows = query_all(
+            """SELECT substr(c.commit_hash, 1, 12) AS hash,
+                      pc.slug AS commit_project, pb.slug AS branch_project
+                 FROM vcs_commits  c
+                 JOIN vcs_branches b  ON b.id  = c.branch_id
+                 JOIN projects     pc ON pc.id = c.project_id
+                 JOIN projects     pb ON pb.id = b.project_id
+                WHERE c.project_id <> b.project_id
+                LIMIT 20""")
+        return [
+            f"commit {r['hash']} says project {r['commit_project']} but its "
+            f"branch belongs to {r['branch_project']} — the two ways of "
+            f"deriving a commit's project disagree, so a Commit entity can "
+            f"be built under two different external_refs"
+            for r in rows]
+
+    def _check_authority_claims_are_stable(self):
+        """Invariant: no entity's source_authority has been overwritten
+        by a second adapter since the last acknowledged flip.
+
+        Replaces `symbol_refs_are_authority_disjoint`, which could not
+        fail. That check was:
+
+            SELECT external_ref, COUNT(DISTINCT source_authority)
+              FROM entities WHERE kind = 'Symbol'
+             GROUP BY external_ref
+            HAVING COUNT(DISTINCT source_authority) > 1
+
+        `entities` is UNIQUE(kind, external_ref), so there is at most
+        one row per group and therefore exactly one source_authority per
+        group. The HAVING clause is unsatisfiable. It returned `ok` on
+        every run it ever had, independent of the state of the world,
+        and asserted a HEAD-covering claim each time.
+
+        Its own docstring described the real failure mode correctly --
+        "whichever ingests second wins and silently relabels the other's
+        node" -- which shows up as ONE row whose authority changed, not
+        as two rows. The query looked for the wrong shape. This is the
+        right shape, and the place that records it is
+        `observations_archive`, whose trigger captures
+        prior_source_authority on every such update.
+
+        Widened past Symbol, because Symbol is not where it happened.
+        Three kinds have more than one writer: Symbol (python +
+        scip-typescript), Machine (`templedb` at the fleet adapter,
+        `nix` at the generation adapter) and Commit (git ingest plus
+        claims_service's scope mirror). The single authority flip in the
+        graph's whole history is Machine/zMothership2 on 2026-10-07,
+        nix -> templedb, and nothing watched Machine.
+
+        Baselined rather than absolute, the same way
+        file_states_have_recoverable_content learned to be: an
+        already-understood flip must stop being reported or the check
+        becomes a permanent red nobody reads. Acknowledge one by
+        inserting its archive id into
+        `acknowledged_authority_flips`.
+        """
+        from db_utils import query_all
+        rows = query_all(
+            """SELECT oa.id, oa.entity_kind, oa.entity_ref,
+                      oa.prior_source_authority AS was,
+                      oa.source_authority       AS now_,
+                      oa.observed_at
+                 FROM observations_archive oa
+                WHERE oa.prior_source_authority IS NOT oa.source_authority
+                  AND oa.prior_source_authority IS NOT NULL
+                  AND oa.id NOT IN (SELECT archive_id
+                                      FROM acknowledged_authority_flips)
+                ORDER BY oa.observed_at DESC
+                LIMIT 20""")
+        return [
+            f"{r['entity_kind']}/{r['entity_ref']} was relabelled "
+            f"{r['was']} -> {r['now_']} at {r['observed_at']} — two adapters "
+            f"write this kind into one UNIQUE(kind, external_ref) namespace "
+            f"and the second overwrote the first's claim. Fix the ref "
+            f"encoding or retire an adapter; acknowledge with "
+            f"`INSERT INTO acknowledged_authority_flips (archive_id, note) "
+            f"VALUES ({r['id']}, '...')`"
+            for r in rows]
+
+    def _check_symbol_refs_are_authority_disjoint_RETIRED(self):
+        """Retained only as the explanation of why it was replaced.
+
+        Not in the `checks` list. See
+        `_check_authority_claims_are_stable`.
         """
         from db_utils import query_all
         rows = query_all(

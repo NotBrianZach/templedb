@@ -107,15 +107,41 @@ class SummaryCommand(Command):
         # --- Doctor invariants ---
         print()
         print(_c("── Doctor invariants (latest results) ──", 'accent'))
-        checks = query_all(
-            """SELECT check_name,
-                      status,
-                      MAX(ran_at) AS ran_at,
-                      issue_count
-                 FROM invariant_checks
-                GROUP BY check_name
+        # `ran_at DESC, id DESC`, not `MAX(ran_at)` with bare columns.
+        # ran_at has second granularity and a doctor pass writes ~54 rows
+        # inside one second, so ties are routine; SQLite does not promise
+        # which row's bare `status` comes back from a tied max. This is
+        # the tiebreaker doctor_history already uses, and for the same
+        # reason — see its comment.
+        recorded = query_all(
+            """SELECT check_name, status, ran_at, issue_count FROM (
+                   SELECT check_name, status, ran_at, issue_count,
+                          ROW_NUMBER() OVER (PARTITION BY check_name
+                                             ORDER BY ran_at DESC, id DESC) rn
+                     FROM invariant_checks)
+                WHERE rn = 1
                 ORDER BY ran_at DESC"""
         )
+        # The roster comes from the code, not from what has ever been
+        # recorded. Deriving it from invariant_checks meant a renamed
+        # check lingered forever: commit_hash_case_is_unambiguous was
+        # replaced by commit_hash_is_canonical, and its last result
+        # ('ok', 2026-10-06) was still counted as a passing invariant
+        # 67 days later — 52 "tracked" against 51 in code. Worse, the
+        # pane dates itself by its OLDEST per-check result, so the ghost
+        # pinned "stalest 67d ago" on permanently, and a staleness
+        # warning that never clears is read as no warning at all.
+        try:
+            from cli.commands.entity import EntityCommands
+            live = set(EntityCommands().CHECK_NAMES)
+        except Exception:
+            # Never let the roster lookup break the pane; fall back to
+            # the old behaviour, which is wrong in one way rather than
+            # absent entirely.
+            live = {c['check_name'] for c in recorded}
+        checks = [c for c in recorded if c['check_name'] in live]
+        retired = [c for c in recorded if c['check_name'] not in live]
+        never_run = sorted(live - {c['check_name'] for c in recorded})
         if not checks:
             print(f"  {_c('(no doctor runs — try `templedb doctor entities`)', 'muted')}")
         else:
@@ -151,8 +177,21 @@ class SummaryCommand(Command):
                 stale_note = _c(f"  — stalest {oldest_age}, "
                                 f"re-run `templedb doctor entities`",
                                 'yellow')
-            print(f"  {_c(f'{len(checks)} invariants tracked; ', 'muted')}"
+            # `len(live)`, not `len(checks)`: a check that exists but has
+            # never been recorded is tracked and unmeasured, and saying
+            # "51 tracked" while only showing 48 results would be the
+            # same omission in the other direction.
+            print(f"  {_c(f'{len(live)} invariants tracked; ', 'muted')}"
                   f"{_c(counts, summary_color)}{stale_note}")
+            if never_run:
+                print(f"  {_c(f'{len(never_run)} never run: ' + ', '.join(never_run[:3]) + (' …' if len(never_run) > 3 else ''), 'yellow')}")
+            if retired:
+                # Named, not hidden. The rows are real history; they are
+                # just not evidence about a property that still exists.
+                print(f"  {_c(f'{len(retired)} retired check(s) still in '
+                              f'invariant_checks: '
+                              + ', '.join(c['check_name'] for c in retired[:3]),
+                              'muted')}")
 
             # Show problems first. The previous `checks[:3]` sliced the
             # list by recency, so a violated check could be hidden behind

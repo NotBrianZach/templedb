@@ -43,19 +43,36 @@ class ClaimsCommands(Command):
                   "evidence (test runs, AST builds) — run some.")
             return 0
 
+        # Three states, not two. A defeated claim is neither covering
+        # HEAD nor merely silent about it: something observed at the very
+        # commit it is scoped to contradicts it. Counting it as covering
+        # — which is what happened while `undercuts` had no writer — told
+        # the reader the opposite of what the system knew.
         covering = sum(1 for r in rows if r["covers_head"])
-        print(f"\n{len(rows)} claim(s) for {args.project_slug}: "
-              f"{covering} covering HEAD, {len(rows) - covering} at older "
-              f"revisions\n")
+        defeated = sum(1 for r in rows if r["defeated"])
+        older = len(rows) - covering - defeated
+        tally = f"{covering} covering HEAD, {older} at older revisions"
+        if defeated:
+            tally += f", {defeated} defeated"
+        print(f"\n{len(rows)} claim(s) for {args.project_slug}: {tally}\n")
         for r in rows:
-            mark = "HEAD" if r["covers_head"] else r["revision"]
+            if r["defeated"]:
+                mark = "DEFEATED"
+            elif r["covers_head"]:
+                mark = "HEAD"
+            else:
+                mark = r["revision"]
             flag = "!" if r["undercutting"] else " "
             print(f"  [{mark:>12}]{flag} #{r['id']}  {r['statement']}")
             scope = f"warrant={r['warrant_kind']}  by={r['asserted_by']}"
             if r["host_name"]:
                 scope += f"  host={r['host_name']}"
             print(f"                  {scope}")
-            if not r["covers_head"]:
+            if r["defeated"]:
+                print(f"                  contradicted at its own revision "
+                      f"{r['revision']} by {r['undercutting']} later "
+                      f"observation(s) — `templedb claims show {r['id']}`")
+            elif not r["covers_head"]:
                 print(f"                  still true at {r['revision']}; "
                       f"says nothing about HEAD")
             print()
@@ -79,20 +96,36 @@ class ClaimsCommands(Command):
         print(f"  warrant    {claim['warrant_kind']}")
         if claim["warrant_gloss"]:
             print(f"             {claim['warrant_gloss']}")
+        # Both timestamps. A claim re-asserted hourly for a day and one
+        # written once read identically from created_at alone, and the
+        # re-assertion is the thing a reader needs in order to tell "last
+        # confirmed recently" from "asserted once in October".
         print(f"  asserted   {claim['asserted_by']} at {claim['created_at']}")
+        if claim["updated_at"] and claim["updated_at"] != claim["created_at"]:
+            print(f"  confirmed  last re-asserted {claim['updated_at']}")
         if claim["report_ref"]:
             print(f"  report     {claim['report_ref']}")
         if claim["inputs_json"]:
             print(f"  inputs     {claim['inputs_json']}")
 
+        # 'undercuts' first. Contrary evidence that sorts below forty
+        # supporting rows is contrary evidence nobody reads.
         evidence = query_all(
-            "SELECT evidence_kind, evidence_ref, role FROM claim_evidence "
-            "WHERE claim_id = ? ORDER BY role, evidence_kind", (args.claim_id,))
+            "SELECT evidence_kind, evidence_ref, role, observed_at "
+            "FROM claim_evidence WHERE claim_id = ? "
+            "ORDER BY role = 'supports', observed_at DESC", (args.claim_id,))
+        undercutting = [e for e in evidence if e['role'] == 'undercuts']
         print(f"\n  evidence ({len(evidence)}):")
         for e in evidence or []:
-            print(f"    {e['role']:<10} {e['evidence_kind']} {e['evidence_ref']}")
+            print(f"    {e['role']:<10} {e['evidence_kind']} {e['evidence_ref']}"
+                  f"  {e['observed_at'] or ''}")
         if not evidence:
             print("    (none — this claim is an assertion, not an observation)")
+        if undercutting:
+            print(f"\n  ⚠ DEFEATED — {len(undercutting)} observation(s) at this "
+                  f"same revision contradict this claim. It was true when "
+                  f"asserted and is not being retracted; the contrary "
+                  f"evidence is recorded alongside it.")
 
         print("\n  Phase 1 records warrants but does not check them; there is "
               "no verdict here yet.\n")

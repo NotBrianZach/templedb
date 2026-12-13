@@ -892,20 +892,43 @@ class VCSService(BaseService):
                 'reason': 'no vcs_session_heads row for (session, branch)',
             }
 
-        # Fast-forward is a compare-and-swap on vcs_branches.head_commit_id:
-        # advance the shared HEAD only if it still equals the session's
-        # fork point. `IS` (not `=`) matches NULL correctly (a session
-        # that started on an empty branch has base_commit_id IS NULL).
-        # Reading + updating separately would race — two concurrent
-        # publishers could both pass a pre-check and the second would
-        # silently overwrite the first's HEAD.
+        # Fast-forward is a compare-and-swap on vcs_branches.head_commit_id.
+        # `IS` (not `=`) matches NULL correctly — a session that started on
+        # an empty branch has base_commit_id IS NULL. Reading + updating
+        # separately would race: two concurrent publishers could both pass
+        # a pre-check and the second would silently overwrite the first.
+        #
+        # Two accepted prior values, not one, and the second is not a
+        # weakening. `update_branch_head_on_commit` fires AFTER INSERT ON
+        # vcs_commits unconditionally, so by the time a session publishes,
+        # the shared head is already its OWN tip — the trigger installed
+        # it at commit time. Comparing only against base_commit_id
+        # therefore never matched, and publish returned 'diverged' with
+        # nothing racing it.
+        #
+        # That went unnoticed because the bug this is paired with hid it:
+        # commit.py seeded base_commit_id from the branch head AFTER
+        # create_commit, so base == the session's own first commit, and
+        # for a single-commit session the CAS compared the head against
+        # itself and passed by coincidence. Fixing the fork point exposed
+        # the real comparison. The two have to land together.
+        #
+        # Race protection is intact. The head is allowed to be either the
+        # fork point (nothing moved) or this session's tip (the trigger
+        # moved it and nobody else has published since). If a third
+        # session published in between, the head is neither of those and
+        # the CAS still refuses — which is the case the guarantee exists
+        # for. The lasting fix is to make the trigger conditional on
+        # session_id IS NULL so the head never moves for a private
+        # commit; until then this is what makes publish honest.
         from db_utils import get_connection
         conn = get_connection()
         cursor = conn.execute(
             "UPDATE vcs_branches SET head_commit_id = ? "
-            "WHERE id = ? AND head_commit_id IS ?",
+            "WHERE id = ? AND (head_commit_id IS ? OR head_commit_id IS ?)",
             (session_head['head_commit_id'], branch_id,
-             session_head['base_commit_id']),
+             session_head['base_commit_id'],
+             session_head['head_commit_id']),
         )
         if cursor.rowcount == 0:
             # Read the current shared HEAD so callers get a useful

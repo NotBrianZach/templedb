@@ -680,17 +680,48 @@ def load_structure_tests_from_db(project_slug: str):
         return None
 
 
+def _project_id_for(project_slug: str):
+    """Project id, or None. Separate so callers can resolve HEAD before
+    doing work without also having to hold a project row."""
+    try:
+        from db_utils import query_one
+        row = query_one("SELECT id FROM projects WHERE slug = ?",
+                        (project_slug,))
+        return row["id"] if row else None
+    except Exception:
+        return None
+
+
 def resolve_head_commit_id(project_id: int):
     """Best-effort HEAD for a project, used to pin a test run to a revision.
 
-    Deliberately not `vcs_branches.head_commit_id`: migration 107 notes
-    that column is only sporadically advanced (the workspace-commit path
-    never touches it), so derive the tip the way most readers do. A
-    session's private commits sort newest, so an in-session run pins to
-    the session tip rather than the shared HEAD, which is the revision
-    the tests actually saw. Returns None for a project with no commits —
-    the run is still recorded, just unpinned.
+    Call this BEFORE the work whose revision it is meant to name.
+
+    Not `vcs_branches.head_commit_id`, but the reason this docstring used
+    to give for that is wrong and worth correcting rather than deleting:
+    it cited migration 107's note that the column "is only sporadically
+    advanced (the workspace-commit path never touches it)". The
+    `update_branch_head_on_commit` trigger advances it on *every* insert
+    into `vcs_commits`, including that path — migration 107's header
+    predates an understanding of the trigger. The column's real problem
+    is the opposite one: it advances too eagerly, so it can name a
+    session-private commit (measured 2026-12-13: two projects' branch
+    head was a private commit of a session that ended months earlier).
+
+    This resolver has its own version of that problem — it is
+    visibility-blind, so a private commit with the newest timestamp wins
+    here too. Fixing both means one resolver with an explicit
+    `visibility=` argument, which is a larger change than this one;
+    until then the two disagreements are at least documented in the same
+    place. A session's private commits sorting newest is also the
+    behaviour an in-session run wants, which is why this is not simply
+    wrong.
+
+    Returns None for a project with no commits, or when project_id is
+    None — the run is still recorded, just unpinned.
     """
+    if project_id is None:
+        return None
     from db_utils import query_one
     row = query_one("""
         SELECT id FROM vcs_commits
@@ -701,8 +732,23 @@ def resolve_head_commit_id(project_id: int):
     return row["id"] if row else None
 
 
-def save_test_run(project_slug: str, result: 'TestResult', duration_ms: int, output: str):
+def save_test_run(project_slug: str, result: 'TestResult', duration_ms: int,
+                  output: str, commit_id=None):
     """Save test run results to DB, pinned to the revision under test.
+
+    `commit_id` is required in practice and keyword-optional only so an
+    older caller fails loudly on the claim rather than silently writing
+    an unpinned row. **Resolve it before the suite runs, not here.**
+
+    This function used to resolve HEAD itself, which put the read at
+    `start_time + duration_ms` — 40 to 120 seconds after the tests
+    actually started under `pytest -n 8`. Any commit landing in that
+    window became the revision the run was attributed to, and the
+    `tests-all-passed` claim was asserted against it: a green suite
+    certifying a commit it never saw. With several agent sessions
+    committing concurrently that is not a remote race. `run_tests`
+    already held `start_time`; it just was not used for anything but the
+    duration.
 
     A clean run also asserts a `tests-all-passed` claim. Only a clean
     one: a failing run stays in test_runs as evidence, but a claim is a
@@ -715,7 +761,15 @@ def save_test_run(project_slug: str, result: 'TestResult', duration_ms: int, out
         project = query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
         if not project:
             return
-        commit_id = resolve_head_commit_id(project["id"])
+        if commit_id is None:
+            # No scope was handed down. Record the run — it is still a
+            # real observation — but leave it unpinned rather than
+            # inventing a revision for it now, which is the whole bug.
+            logger.warning(
+                "test run for %s recorded without a revision: the caller did "
+                "not resolve HEAD before the suite ran, and resolving it now "
+                "would attribute the result to whatever landed meanwhile",
+                project_slug)
         total = result.passed + result.failed
         run_id = execute(
             "INSERT INTO test_runs (project_id, commit_id, total_tests, passed, failed, duration_ms, output) VALUES (?,?,?,?,?,?,?)",
@@ -954,6 +1008,10 @@ def run_tests(project_slug: str, project_path: Path, verbose=False, dry_run=Fals
     servers = []
     result = TestResult()
     start_time = time.time()
+    # Pin the revision under test BEFORE running anything. Resolved here
+    # and carried down to save_test_run, which used to read it itself
+    # after the suite finished — see that function for what that cost.
+    head_commit_id = resolve_head_commit_id(_project_id_for(project_slug))
 
     try:
         # Try loading tests from DB first, fall back to hardcoded
@@ -1066,5 +1124,5 @@ def run_tests(project_slug: str, project_path: Path, verbose=False, dry_run=Fals
         f"{'PASS' if ok else 'FAIL'}: {name}" for name, ok in
         [(name, True) for name in [""] * result.passed] +
         [(name, False) for name, _ in result.errors]
-    ))
+    ), commit_id=head_commit_id)
     return result.summary()

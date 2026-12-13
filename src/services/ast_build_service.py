@@ -136,9 +136,28 @@ class AstBuildService(BaseService):
 
         # 6. Record in DB (or update if hash matched but disk was missing)
         if existing:
+            # COALESCE on both verification columns. `buildable` is None
+            # whenever run_nix_build is false, and this UPDATE is reached
+            # on any re-run that falls past the idempotency skip — a
+            # missing build_dir, or copy_support_files on an existing one.
+            # So a re-run without verification used to overwrite
+            # nix_buildable=1 with NULL, which the column's own comment
+            # defines as "not attempted": a positive observation decaying
+            # into an absence of one, with no row anywhere recording that
+            # it was ever 1. Claims from _assert_build_claim reference
+            # this row by host/output_hash, so the claim would have
+            # survived while its evidence quietly reverted to unverified.
+            #
+            # COALESCE is the narrow fix. The structural one is to make
+            # ast_builds the span ENTITY_GRAPH_DESIGN.md calls it — one
+            # row per build ATTEMPT, with (output_hash, host_name) an
+            # index rather than a key — so re-verification appends
+            # instead of overwriting. That is a migration, not a guard.
             execute(
                 "UPDATE ast_builds SET output_path = ?, manifest_json = ?, "
-                "nix_buildable = ?, nix_build_error = ? WHERE id = ?",
+                "nix_buildable = COALESCE(?, nix_buildable), "
+                "nix_build_error = COALESCE(?, nix_build_error) "
+                "WHERE id = ?",
                 (str(build_dir), manifest_bytes.decode("utf-8"),
                  buildable, build_err, existing["id"]),
             )

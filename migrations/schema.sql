@@ -14,8 +14,19 @@
 -- That failure mode has bitten twice (075-082, then 084-125). Use --check in CI.
 
 -- ======================================================================
--- Tables (139)
+-- Tables (141)
 -- ======================================================================
+
+CREATE TABLE IF NOT EXISTS acknowledged_authority_flips (
+    archive_id   INTEGER PRIMARY KEY REFERENCES observations_archive(id)
+                   ON DELETE CASCADE,
+    -- Why this flip is tolerated. Required, because an acknowledgement
+    -- with no reason is indistinguishable from someone silencing the
+    -- check, which is the failure mode being fixed.
+    note         TEXT NOT NULL,
+    acknowledged_by TEXT,
+    acknowledged_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE IF NOT EXISTS agent_events (
     id INTEGER PRIMARY KEY,
@@ -246,6 +257,15 @@ CREATE TABLE IF NOT EXISTS ast_builds (
     promoted_at         TIMESTAMP,
     deployment_id       INTEGER,
     UNIQUE(output_hash, host_name)
+);
+
+CREATE TABLE IF NOT EXISTS archive_sweeps (
+    id            INTEGER PRIMARY KEY,
+    cutoff_days   INTEGER NOT NULL,
+    rows_before   INTEGER NOT NULL,
+    rows_removed  INTEGER NOT NULL,
+    rows_after    INTEGER NOT NULL,
+    swept_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (

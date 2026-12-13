@@ -128,6 +128,80 @@ def assert_claim(project_id: int,
         return None
 
 
+def undercut_claim(project_id: int,
+                   commit_id: int,
+                   statement: str,
+                   evidence: Iterable[dict] = ()) -> Optional[int]:
+    """Attach contrary evidence to an existing claim at this revision.
+
+    The counterpart to `assert_claim`, and the thing that makes "absence
+    of a claim is meaningful" actually true.
+
+    The original reasoning was that a producer need only assert on
+    success: a failing run stays in its own table as evidence, no claim
+    is made, and a revision with no claim is a revision nothing stands
+    behind. That holds only if the revision advances at least as often
+    as the proposition's truth value changes. It does not. Doctor runs
+    several times a day and HEAD moves every few days, so a claim
+    asserted while a check was passing survived the same check failing
+    at the same commit — the row is keyed
+    (project_id, commit_id, statement) and `ON CONFLICT DO UPDATE` only
+    ever refreshed it. Measured 2026-12-13: three claims scoped to
+    A61FFD04B04D asserted invariants that doctor's own latest run, at
+    that same revision, reported violated.
+
+    So the claim is not deleted. Deleting it would destroy the true fact
+    that the property held at this revision earlier, which is the
+    history the table exists to keep. Instead it carries its own
+    defeater, which is what `claim_evidence.role = 'undercuts'` was
+    declared for and what nothing had ever written: 0 of 11,698 evidence
+    rows carried it before this.
+
+    Returns the claim id when one existed to undercut, else None — a
+    proposition nobody asserted needs no defeater, and saying so is not
+    an error.
+    """
+    if not _ready() or not commit_id:
+        return None
+    try:
+        from db_utils import execute, query_one
+        row = query_one(
+            "SELECT id FROM claims WHERE project_id=? AND commit_id=? "
+            "AND statement=?",
+            (project_id, commit_id, statement),
+        )
+        if not row:
+            return None
+        claim_id = row["id"]
+        for ev in evidence:
+            execute(
+                """INSERT INTO claim_evidence
+                       (claim_id, evidence_kind, evidence_ref, role,
+                        evidence_hash)
+                     VALUES (?, ?, ?, 'undercuts', ?)
+                   ON CONFLICT(claim_id, evidence_kind, evidence_ref)
+                     DO UPDATE SET
+                       observed_at   = datetime('now'),
+                       role          = 'undercuts',
+                       evidence_hash = excluded.evidence_hash""",
+                (claim_id, ev["kind"], str(ev["ref"]), ev.get("hash")),
+            )
+            target = _entity_id(ev["kind"], str(ev["ref"]))
+            if target is None and ev["kind"] in _EVIDENCE_KINDS:
+                target = _upsert_entity(
+                    ev["kind"], str(ev["ref"]),
+                    _EVIDENCE_KINDS[ev["kind"]](str(ev["ref"])),
+                    sync_scope='machine-local')
+            # A distinct edge kind, not 'rests-on'. A claim does not rest
+            # on the thing that defeats it, and collapsing the two would
+            # make `entity explore` show a contradiction as support.
+            _link(_entity_id("Claim", str(claim_id)), "defeated-by", target)
+        return claim_id
+    except Exception as e:
+        logger.debug(f"claim not undercut ({statement!r}): {e}")
+        return None
+
+
 # ── Entity-graph mirroring ───────────────────────────────────────────
 # Claims become kind='Claim' entities so the existing /entities browser
 # and `templedb entity` CLI render them with no new display code.
@@ -286,6 +360,16 @@ def coverage(project_slug: str, limit: int = 200) -> List[dict]:
     revision is not false — it has simply stopped saying anything about
     the current one, which is the honest reading and the thing that lets
     old claims keep earning their keep.
+
+    `defeated` is the third state, and it is not the same as either.
+    A claim that acquired undercutting evidence at its own revision is
+    neither silent nor standing: something was observed at the very
+    commit it is scoped to that contradicts it. Reporting that as
+    `covers_head` — which is what happened until `undercut_claim` had a
+    caller — tells the reader the opposite of what the system knows.
+    `updated_at` is returned alongside `created_at` for the same reason:
+    a claim re-asserted hourly for a day and a claim written once read
+    identically from `created_at` alone.
     """
     if not _ready():
         return []
@@ -298,12 +382,21 @@ def coverage(project_slug: str, limit: int = 200) -> List[dict]:
                c.asserted_by,
                c.report_ref,
                c.created_at,
+               c.updated_at,
                substr(vc.commit_hash, 1, 12) AS revision,
-               CASE WHEN c.commit_id = head.id THEN 1 ELSE 0 END AS covers_head,
                (SELECT COUNT(*) FROM claim_evidence ce
                  WHERE ce.claim_id = c.id AND ce.role = 'supports') AS supporting,
                (SELECT COUNT(*) FROM claim_evidence ce
-                 WHERE ce.claim_id = c.id AND ce.role = 'undercuts') AS undercutting
+                 WHERE ce.claim_id = c.id AND ce.role = 'undercuts') AS undercutting,
+               CASE WHEN EXISTS (SELECT 1 FROM claim_evidence ce
+                                  WHERE ce.claim_id = c.id
+                                    AND ce.role = 'undercuts')
+                    THEN 1 ELSE 0 END AS defeated,
+               CASE WHEN c.commit_id = head.id
+                     AND NOT EXISTS (SELECT 1 FROM claim_evidence ce
+                                      WHERE ce.claim_id = c.id
+                                        AND ce.role = 'undercuts')
+                    THEN 1 ELSE 0 END AS covers_head
           FROM claims c
           JOIN projects p   ON p.id = c.project_id
           JOIN vcs_commits vc ON vc.id = c.commit_id
@@ -314,6 +407,6 @@ def coverage(project_slug: str, limit: int = 200) -> List[dict]:
                       ORDER BY vc2.commit_timestamp DESC, vc2.id DESC
                       LIMIT 1) head ON head.project_id = c.project_id
          WHERE p.slug = ?
-         ORDER BY covers_head DESC, c.created_at DESC
+         ORDER BY defeated DESC, covers_head DESC, c.created_at DESC
          LIMIT ?
     """, (project_slug, project_slug, limit))

@@ -610,11 +610,35 @@ class CommitCommand:
                         # First commit for this session on this branch —
                         # seed base_commit_id with the shared HEAD (may
                         # be NULL if the branch is empty).
-                        shared = self.vcs_repo.query_one(
-                            "SELECT head_commit_id FROM vcs_branches WHERE id = ?",
-                            (branch_id,),
-                        )
-                        base_commit_id = shared['head_commit_id'] if shared else None
+                        #
+                        # `parent_commit_id`, not a fresh read. The read this
+                        # replaced ran AFTER create_commit, so
+                        # update_branch_head_on_commit had already moved
+                        # vcs_branches.head_commit_id to the commit we just
+                        # made — and the "shared HEAD at session start" we
+                        # wrote was the session's own first commit. 103 of
+                        # 109 vcs_session_heads rows carry that value, i.e.
+                        # migration 107's fork point was never once recorded.
+                        #
+                        # Two things broke downstream. The fork point is the
+                        # only record of what a session's work was built on,
+                        # and for a still-private commit nothing upstream
+                        # holds it (agent/intent are originator authorities),
+                        # so it was unrecoverable. And publish_session_head's
+                        # compare-and-swap is `WHERE head_commit_id IS
+                        # <base_commit_id>`: for a multi-commit session the
+                        # branch head is the tip while base is the first
+                        # commit, so the CAS matched nothing and publish
+                        # reported 'diverged' — blaming a race — when no
+                        # other session had touched the branch. That is the
+                        # stranded-commits failure reconcile_session_head was
+                        # written to work around.
+                        #
+                        # parent_commit_id is the same quantity, read 20
+                        # lines above for exactly this reason (see its
+                        # comment). Reusing it cannot drift from the value
+                        # the commit actually descends from.
+                        base_commit_id = parent_commit_id
                         self.vcs_repo.execute(
                             "INSERT INTO vcs_session_heads "
                             "(session_id, branch_id, head_commit_id, base_commit_id) "
