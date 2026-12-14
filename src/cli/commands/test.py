@@ -68,10 +68,81 @@ class TestCommands(Command):
             print(f"  Try: templedb project checkout {slug}")
             return 1
 
+        # Identity-only: answer "what would this run be attributed to?"
+        # without running anything. The question people were previously
+        # answering by reading test_runs.commit_id after the fact, which
+        # is where the unearned pin was invisible.
+        if getattr(args, 'identity', False):
+            return self._print_identity(slug, project_path)
+
         # Import and run
         from test_runner import run_tests
+        if getattr(args, 'snapshot', False):
+            return self._run_on_snapshot(slug, verbose, dry_run)
         success = run_tests(slug, project_path, verbose=verbose, dry_run=dry_run)
         return 0 if success else 1
+
+    def _print_identity(self, slug: str, project_path: Path) -> int:
+        from test_runner import capture_identity
+        ident = capture_identity(slug, project_path)
+        if ident is None:
+            print("Execution identity unavailable (pre-158 database?)")
+            return 1
+        print(f"\n  tree          {ident.tree_path}")
+        print(f"  kind          {ident.tree_kind}")
+        print(f"  digest        {ident.tree_digest}")
+        print(f"  files         {len(ident.manifest)}")
+        print(f"  branch        {ident.branch_name or '-'}")
+        print(f"  session       {ident.session_id or '-'}")
+        print(f"  host          {ident.host_name}")
+        print(f"  env digest    {ident.env_digest}")
+        print(f"  resolution    {ident.resolution}")
+        print(f"  would pin     {ident.commit_id or '(nothing — unpinned)'}")
+        print(f"  because       {ident.resolution_detail}")
+        if ident.dirty_files:
+            print(f"  differing     {len(ident.dirty_files)} file(s):")
+            for p in ident.dirty_files[:10]:
+                print(f"                  {p}")
+        print()
+        return 0 if ident.is_verified else 1
+
+    def _run_on_snapshot(self, slug: str, verbose: bool, dry_run: bool) -> int:
+        """Run against an immutable materialization of the DB snapshot.
+
+        The difference from a normal run is not convenience. Against a
+        live workspace, `dirty` and `mutated` are *detected*; against a
+        read-only tree nothing else knows the path of, they are
+        unreachable, so a green run here is the strongest form of the
+        evidence this command can produce.
+        """
+        import shutil
+        import stat
+        from services.execution_identity import materialize_snapshot
+        from test_runner import run_tests
+
+        root = materialize_snapshot(slug)
+        if root is None:
+            print(f"Could not materialize a snapshot for '{slug}'")
+            return 1
+        print(f"Snapshot: {root} (read-only)")
+        try:
+            success = run_tests(slug, root, verbose=verbose, dry_run=dry_run,
+                                tree_kind='snapshot')
+            return 0 if success else 1
+        finally:
+            # The tree is 0444/0555 by design, so rmtree needs the write
+            # bit back first — deepest-first, or chmod on a directory
+            # locks out the children still inside it.
+            for p in sorted(root.rglob("*"), reverse=True):
+                try:
+                    p.chmod(p.stat().st_mode | stat.S_IWUSR)
+                except OSError:
+                    pass
+            try:
+                root.chmod(root.stat().st_mode | stat.S_IWUSR)
+                shutil.rmtree(root)
+            except OSError as e:
+                print(f"  (snapshot left at {root}: {e})")
 
     def _list_testable(self) -> int:
         """List projects that can be tested."""
@@ -112,5 +183,12 @@ def register(cli):
     test_parser.add_argument('--dry-run', action='store_true', help='Show what would be tested')
     test_parser.add_argument('--production', action='store_true',
                             help='Test against live production site')
+    test_parser.add_argument('--snapshot', action='store_true',
+                            help='Run against an immutable materialization of '
+                                 'the DB snapshot, so the revision pin cannot '
+                                 'be invalidated by a mid-run edit')
+    test_parser.add_argument('--identity', action='store_true',
+                            help='Print the execution identity this run would '
+                                 'be attributed to, and exit without running')
     test_parser.add_argument('--list', dest='list_projects', action='store_true',
                             help='List testable projects')

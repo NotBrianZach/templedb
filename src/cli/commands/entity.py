@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+import entity_projection
 from cli.core import Command
 from logger import get_logger
 
@@ -40,49 +41,25 @@ logger = get_logger(__name__)
 class EntityCommands(Command):
     """Entity graph ingest + query + reconcile."""
 
+    # Per-kind default sync_scope. Values: 'fleet' | 'machine-local' |
+    # 'none'; set at insert time by the projection layer. Q5 answer
+    # classification.
+    #
+    # The table itself moved to src/entity_projection.py, which is the
+    # one place that writes `entities`. It stays reachable under this
+    # name because `_check_machine_local_scope_boundary`'s message names
+    # "_SYNC_SCOPES in entity.py" and a test asserts the two are the
+    # same object — the alias is what makes "there is only one table"
+    # falsifiable rather than asserted in a comment, which is how
+    # claims_service came to carry a second copy.
+    _SYNC_SCOPES = entity_projection.SYNC_SCOPES
+
     # Per-adapter declared version. Bump when the adapter's emitted
     # shape changes (new entity kinds, new relations, resolution
     # semantics). Recorded on every ingestion_runs row so cross-machine
     # drift shows up as a queryable divergence, not silent noise.
     # See docs/ENTITY_GRAPH_DESIGN.md; recommended by parallel-session
     # report 2026-09-03-1947-answers-to-open-questions-*.html Q3.
-    # Per-kind default sync_scope. Values: 'fleet' | 'machine-local' | 'none'.
-    # Set at ingest time in _upsert_entity. Q5 answer classification.
-    _SYNC_SCOPES = {
-        'Project':      'fleet',
-        'Commit':       'fleet',
-        'File':         'fleet',
-        'Deployment':   'fleet',
-        'Machine':      'fleet',
-        'Generation':   'fleet',
-        'AstBuild':     'fleet',
-        'Report':       'fleet',
-        'Decision':     'fleet',
-        'EditIntent':   'fleet',
-        'Symbol':       'machine-local',
-        'ToolCall':     'machine-local',
-        'AgentSession': 'machine-local',
-        # A VCS session is keyed on (author, host, name) and owns trees
-        # on one filesystem, so it cannot mean anything on another
-        # machine.
-        'Session':      'machine-local',
-        # A checkout is a directory on one filesystem.
-        'Checkout':     'machine-local',
-        # Evidence rows projected by claims_service: a test run
-        # happened on this machine, an invariant check ran against
-        # this machine's database.
-        'TestRun':        'machine-local',
-        'InvariantCheck': 'machine-local',
-        # Nix store: default machine-local since per-machine.
-        # Deployment references bump these implicitly at query time.
-        'StorePath':    'machine-local',
-        'Derivation':   'machine-local',
-        # Physical file mirror locations (checkout, edit-workspace,
-        # nix-store overlay) — each machine has its own filesystem
-        # layout.
-        'MirrorLocation': 'machine-local',
-    }
-
     _ADAPTER_VERSIONS = {
         'git':     '1.1',    # 1.1 dual-writes Commit.attributes_json
                              # from vcs_commit_parents + metadata (Q4)
@@ -3956,6 +3933,8 @@ WantedBy=timers.target
              self._check_session_bases_are_not_self_owned),
             ('commit_project_matches_branch_project',
              self._check_commit_project_matches_branch_project),
+            ('test_claims_rest_on_verified_runs',
+             self._check_test_claims_rest_on_verified_runs),
         ]
 
     # Names only. `summary` needs the roster without constructing the
@@ -3965,8 +3944,7 @@ WantedBy=timers.target
         return [name for name, _fn in self._checks()]
 
     def _run_checks(self, checks) -> int:
-        import json, time
-        from db_utils import execute
+        import time
         # Scope for the claims these runs assert. Resolved once, before
         # the loop: every check in this pass observed the same revision,
         # and re-resolving per check would let HEAD move underneath a
@@ -3996,35 +3974,55 @@ WantedBy=timers.target
                 print(f"      - {issue}")
             if len(issues) > 5:
                 print(f"      ... and {len(issues) - 5} more")
-            # Persist to invariant_checks (migration 092).
-            check_row_id = None
-            try:
-                check_row_id = execute(
-                    """INSERT INTO invariant_checks
-                           (check_name, duration_ms, status,
-                            issue_count, sample_issues_json)
-                         VALUES (?, ?, ?, ?, ?)""",
-                    (name, elapsed_ms, status, len(issues),
-                     json.dumps(issues[:20]) if issues else note),
-                )
-            except Exception as e:
-                # Non-fatal — doctor is diagnostic, not required.
-                logger.debug(f"invariant_checks record failed: {e}")
-            if status == 'ok':
-                self._assert_invariant_claim(claim_scope, name, check_row_id)
-            elif status == 'violated':
-                # A claim asserted while this check was passing survives
-                # it failing, because both are scoped to the same commit
-                # and HEAD moves far more slowly than doctor runs. Give
-                # the claim its defeater rather than leaving it standing.
-                # 'error' is deliberately excluded: a check that could
-                # not run is not contrary evidence, the same reasoning
-                # _reconcile_invariant uses for refusing to settle on it.
-                self._undercut_invariant_claim(claim_scope, name,
-                                               check_row_id, issues)
-            self._reconcile_invariant(name, status, issues, check_row_id)
+            self._record_check_result(name, status, issues, note,
+                                      elapsed_ms, claim_scope)
             problems.extend(issues)
         return 0 if not problems else 1
+
+    def _record_check_result(self, name, status, issues, note, elapsed_ms,
+                             claim_scope):
+        """Persist one check result. Returns invariant_checks.id or None.
+
+        Extracted from `_run_checks` so that `templedb verify` — which
+        decides *which* checks to run but must record a run it does make
+        exactly as doctor would — has a seam rather than a copy. A
+        second implementation of this would be the defect
+        `claims_service`'s hand-copied `_upsert_entity` already was:
+        both paths assert claims, and two assertion paths drift.
+
+        Everything here is best-effort. Doctor is diagnostic; a recording
+        failure must never change what it reports or its exit status.
+        """
+        import json
+        from db_utils import execute
+        # Persist to invariant_checks (migration 092).
+        check_row_id = None
+        try:
+            check_row_id = execute(
+                """INSERT INTO invariant_checks
+                       (check_name, duration_ms, status,
+                        issue_count, sample_issues_json)
+                     VALUES (?, ?, ?, ?, ?)""",
+                (name, elapsed_ms, status, len(issues),
+                 json.dumps(issues[:20]) if issues else note),
+            )
+        except Exception as e:
+            # Non-fatal — doctor is diagnostic, not required.
+            logger.debug(f"invariant_checks record failed: {e}")
+        if status == 'ok':
+            self._assert_invariant_claim(claim_scope, name, check_row_id)
+        elif status == 'violated':
+            # A claim asserted while this check was passing survives
+            # it failing, because both are scoped to the same commit
+            # and HEAD moves far more slowly than doctor runs. Give
+            # the claim its defeater rather than leaving it standing.
+            # 'error' is deliberately excluded: a check that could
+            # not run is not contrary evidence, the same reasoning
+            # _reconcile_invariant uses for refusing to settle on it.
+            self._undercut_invariant_claim(claim_scope, name,
+                                           check_row_id, issues)
+        self._reconcile_invariant(name, status, issues, check_row_id)
+        return check_row_id
 
     @staticmethod
     def _reconcile_invariant(name, status, issues, check_row_id):
@@ -5052,6 +5050,29 @@ WantedBy=timers.target
         "__class__",
         # injected into class bodies
         "__module__", "__qualname__",
+        # PEP 649 (Python 3.14). Annotations are no longer evaluated at
+        # definition time; the compiler synthesises an `__annotate__`
+        # function per annotated scope and supplies these two names to
+        # it. `symtable` reports them as free in that synthetic scope,
+        # because nothing in the source binds them -- nothing in the
+        # source WROTE the scope.
+        #
+        # Measured 2026-12-14: this invariant is green on the installed
+        # build (python3.13.15) and reports 3,520 issues under the dev
+        # shell (python3.14.10), every one of them one of these two
+        # names, across every annotated file in the tree including
+        # entity.py itself. Nothing in the repo changed; the compiler
+        # did. Without this the invariant goes 3,520-red the moment the
+        # package follows the dev shell to 3.14 -- the "red invariant
+        # nobody can clear" that `_check_no_undefined_names`' own
+        # docstring warns about two paragraphs down, arriving by
+        # interpreter upgrade rather than by anyone writing a bug.
+        #
+        # Found while declaring this check's execution footprint for
+        # `templedb verify`, which has to name the interpreter as an
+        # input precisely because the verdict depends on it. See
+        # docs/INCREMENTAL_VERIFICATION.md.
+        "__classdict__", "__conditional_annotations__",
     })
 
     def _undefined_names_in(self, path: str, source: str):
@@ -7741,14 +7762,23 @@ WantedBy=timers.target
                 f"re-run `templedb ingest all` or bulk-backfill"
                 for r in rows]
 
-    # Kinds that MUST stay machine-local per _SYNC_SCOPES classification.
-    # If any drift to sync_scope='fleet', CRSql (once wired for
-    # entities/relations) would replicate huge per-machine churn
-    # (Symbol re-ingest, tool-call logs, per-host store paths)
+    # Kinds that MUST stay machine-local per the _SYNC_SCOPES
+    # classification. If any drift to sync_scope='fleet', CRSql (once
+    # wired for entities/relations) would replicate huge per-machine
+    # churn (Symbol re-ingest, tool-call logs, per-host store paths)
     # pointlessly across the fleet.
-    _MACHINE_LOCAL_ONLY_KINDS = (
-        'Symbol', 'ToolCall', 'AgentSession', 'StorePath', 'Derivation',
-    )
+    #
+    # Derived from the table rather than re-listed. It used to be a
+    # hand-written five-element tuple against ten classified kinds, so
+    # Session, Checkout, TestRun, InvariantCheck and MirrorLocation were
+    # classified machine-local and then not enforced — the check's own
+    # docstring said "guard against accidental reclassification during
+    # refactors" while being blind to half the kinds a refactor could
+    # reclassify. Verified before widening it: 0 of the 151,186 entities
+    # in those ten kinds currently carry sync_scope='fleet', so this
+    # enforces an invariant that already holds rather than lighting up a
+    # new red.
+    _MACHINE_LOCAL_ONLY_KINDS = entity_projection.MACHINE_LOCAL_KINDS
 
     def _check_machine_local_scope_boundary(self):
         """Invariant: kinds classified as machine-local in _SYNC_SCOPES
@@ -8318,6 +8348,122 @@ WantedBy=timers.target
                 f"commit {r['commit_hash'][:12]} "
                 f"(report {r['report_path']})" for r in rows]
 
+    def _check_test_claims_rest_on_verified_runs(self):
+        """Invariant: a test run names a revision only when it earned one.
+
+        The fourth revision-scope invariant, and the one the other three
+        imply but none of them checks. They watch commits and sessions;
+        this watches the other direction — an *observation* attached to a
+        revision it did not observe. `test_runs.commit_id` was filled by
+        `ORDER BY commit_timestamp DESC LIMIT 1` over the whole project,
+        with no reference to the tree the tests ran in, and a clean run
+        asserted a `tests-all-passed` claim at that commit. Migration 158
+        replaced the guess with a verified correspondence; this is what
+        notices if a pin stops being verified again.
+
+        Two shapes, and they fail differently:
+
+          pinned-unverified   a run carries a commit_id while its own
+                              captured identity says the tree was dirty,
+                              mutated, detached, or unresolvable. Only
+                              reachable now by writing test_runs
+                              directly or by a caller passing commit_id
+                              past save_test_run — which is exactly the
+                              regression worth catching, since that
+                              parameter is kept for compatibility.
+          claim-unverified    a `tests-all-passed` claim resting on a run
+                              that was not verified, or that was
+                              verified against a *different* commit than
+                              the claim is scoped to. This is the one
+                              with teeth: the claim is the thing other
+                              readers act on.
+
+        **Runs with no identity row are counted, not judged.** A pre-158
+        row has no identity because nothing captured one, which is not
+        the same fact as an identity that came out unresolved, and
+        judging them would make this a permanent red reporting one
+        migration — the failure mode
+        `file_states_have_recoverable_content` was baselined to escape
+        and `report_impls_reference_valid_reports` had to be rewritten
+        for. How many are unjudged is logged rather than returned —
+        `_run_checks` only persists a note on 'error', so there is no
+        channel for "ok, with this much not looked at", and an issue
+        would make it red. `test_run_evidence.revision_confidence =
+        'legacy'` is the query that counts them.
+
+        Abstains entirely on a database predating migration 158, for the
+        reason `no_new_unmaintained_columns` gives: an invariant that
+        errors out is worse than one that says nothing, and asking
+        sqlite_master is cheaper than catching db_utils' re-raise after
+        it has already logged at ERROR.
+        """
+        from db_utils import query_all, query_one
+        if not query_one(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name = 'test_run_identity'"):
+            logger.debug(
+                "test_run_identity missing; skipping invariant "
+                "(apply migration 158)")
+            return []
+
+        issues = []
+
+        legacy = query_one(
+            """SELECT COUNT(*) AS n FROM test_runs tr
+                WHERE NOT EXISTS (SELECT 1 FROM test_run_identity ti
+                                   WHERE ti.test_run_id = tr.id)""")
+        if legacy and legacy['n']:
+            logger.debug(
+                "test_claims_rest_on_verified_runs: %d run(s) have no captured "
+                "identity and are not judged", legacy['n'])
+
+        pinned = query_all("""
+            SELECT tr.id, tr.commit_id, ti.resolution, ti.resolution_detail,
+                   substr(vc.commit_hash, 1, 12) AS revision
+              FROM test_runs tr
+              JOIN test_run_identity ti ON ti.test_run_id = tr.id
+              LEFT JOIN vcs_commits vc  ON vc.id = tr.commit_id
+             WHERE tr.commit_id IS NOT NULL
+               AND ti.resolution != 'matched-commit'
+        """)
+        for r in pinned:
+            issues.append(
+                f"test_runs#{r['id']} is pinned to {r['revision'] or r['commit_id']} "
+                f"but its captured identity says '{r['resolution']}': "
+                f"{r['resolution_detail']}")
+
+        claimed = query_all("""
+            SELECT c.id          AS claim_id,
+                   c.statement   AS statement,
+                   tr.id         AS run_id,
+                   tr.commit_id  AS run_commit,
+                   c.commit_id   AS claim_commit,
+                   ti.resolution AS resolution
+              FROM claims c
+              JOIN claim_evidence ce
+                ON ce.claim_id = c.id
+               AND ce.evidence_kind = 'TestRun'
+               AND ce.role = 'supports'
+              JOIN test_runs tr ON tr.id = CAST(ce.evidence_ref AS INTEGER)
+              JOIN test_run_identity ti ON ti.test_run_id = tr.id
+             WHERE c.warrant_kind = 'tests-all-passed'
+               AND (ti.resolution != 'matched-commit'
+                    OR tr.commit_id IS NOT c.commit_id)
+        """)
+        for r in claimed:
+            if r['resolution'] != 'matched-commit':
+                issues.append(
+                    f"claim#{r['claim_id']} ({r['statement'][:60]}) rests on "
+                    f"test_runs#{r['run_id']}, whose identity is "
+                    f"'{r['resolution']}' — the claim's scope was never "
+                    "verified against the bytes that ran")
+            else:
+                issues.append(
+                    f"claim#{r['claim_id']} is scoped to commit "
+                    f"{r['claim_commit']} but rests on test_runs#{r['run_id']}, "
+                    f"verified against commit {r['run_commit']}")
+        return issues
+
     def _check_relations_valid_endpoints(self):
         """Invariant: every relations row points at entities that
         still exist. FK cascade should prevent this but audit anyway."""
@@ -8333,122 +8479,46 @@ WantedBy=timers.target
 
     # ==== helpers ============================================================
 
+    # ==== PROJECTION (forwards to src/entity_projection.py) ===================
+    #
+    # The identity / authority / scope / idempotency / failure contracts
+    # these three used to own now live in `entity_projection`, because
+    # `claims_service` needed the same ones and copied them instead
+    # ("local mirror of EntityCommands._upsert_entity ... a service
+    # importing a CLI class would be the wrong direction" — right
+    # diagnosis, wrong remedy). The copy then kept re-stamping
+    # `observed_at` for the 13 months after this half stopped.
+    #
+    # They survive as forwards rather than being deleted: ~30 adapter
+    # call sites read the bool as "entities added", and
+    # tests/unit/services/test_checks_that_can_actually_fail.py drives
+    # `cmd._upsert_entity` directly. Changing those is a different
+    # change from moving the policy.
+
     def _upsert_entity(self, kind: str, external_ref: str,
                        authority: str, label: Optional[str] = None) -> bool:
-        """Insert-or-refresh an entity. Returns True if a new row was
-        inserted, False otherwise.
+        """Insert-or-refresh an entity. True iff a new row was inserted.
 
-        **`observed_at` means last-CHANGED, not last-seen** (since
-        2026-10-31). This used to refresh it unconditionally, which made
-        every ingest run rewrite every row it looked at, and since
-        `ingest` mostly projects TempleDB's own tables into the graph
-        rather than re-reading the authority, almost none of those rows
-        had changed. Measured before this change: 61,563 of 83,951
-        entities and 58,541 of 92,618 relations all carried an
-        `observed_at` inside the single minute of the last run, while
-        every other timestamp in the table's history had 1-98 rows.
-
-        The cost was not one write per row. `entities_sync_fleet_upd`
-        fires on ANY update of a fleet-scoped row and upserts into
-        `sync_entities`, which is a cr-sqlite table, so each no-op
-        re-stamp also wrote a `sync_entities` row and bumped its CRDT
-        clock -- and then shipped that to every peer as a change. One
-        logical no-op, four physical writes, times ~120,000 rows, times
-        13 runs a day.
-
-        Batching already fixed the worst of it: wrapping each adapter
-        run in one `transaction()` took a no-op `ingest all` from 509 MB
-        of WAL to 11 MB. This removes the remainder by not writing at
-        all when nothing differs.
-
-        Checked before changing the meaning: nothing deletes or expires
-        an entity by `observed_at` age. The two age-based sweeps
-        (`graph gc`, `graph observations`) read `observations_archive`,
-        whose own trigger is already guarded on a real value change, and
-        every entity-removal path (`forget`, `forget_authority`,
-        `prune-orphans`) is explicit or orphan-based. Per-adapter
-        freshness -- the thing "last seen" was wanted for -- lives in
-        `ingestion_runs`, which is what `summary` and `ingest history`
-        read.
-
-        Sets sync_scope on insert per _SYNC_SCOPES table (Q5). Does
-        NOT overwrite existing scope on update — allows manual
-        overrides via SQL to survive re-ingest."""
-        from db_utils import execute, query_one
-        existing = query_one(
-            "SELECT id, label, source_authority FROM entities "
-            "WHERE kind=? AND external_ref=?",
-            (kind, external_ref),
-        )
-        if existing:
-            # COALESCE semantics: a None label means "leave it alone",
-            # so the comparison has to be against what COALESCE would
-            # actually write, not against the argument.
-            effective_label = existing['label'] if label is None else label
-            if (effective_label == existing['label']
-                    and authority == existing['source_authority']):
-                return False
-            execute(
-                """UPDATE entities SET label = COALESCE(?, label),
-                                        observed_at = datetime('now'),
-                                        source_authority = ?
-                    WHERE id = ?""",
-                (label, authority, existing['id']),
-            )
-            return False
-        scope = self._SYNC_SCOPES.get(kind, 'fleet')
-        execute(
-            """INSERT INTO entities
-                   (kind, external_ref, source_authority, label,
-                    sync_scope)
-                 VALUES (?, ?, ?, ?, ?)""",
-            (kind, external_ref, authority, label, scope),
-        )
-        return True
+        Note the asymmetry the adapters depend on: a *relabel* returns
+        False, because callers count this into
+        `ingestion_runs.entities_added` and a refreshed node is not a
+        new one. `entity_projection.upsert_entity(...).changed` is the
+        other question.
+        """
+        return entity_projection.upsert_entity(
+            kind, external_ref, authority, label=label,
+            on_conflict_authority=entity_projection.ADOPT).inserted
 
     def _upsert_relation(self, from_id: int, kind: str, to_id: int,
                          authority: str, attributes=None) -> bool:
-        """Insert-or-refresh a relation. Returns True on new insert.
+        """Insert-or-refresh a relation. True on new insert.
 
-        attributes, when given, is written to attributes_json on insert
-        AND on refresh -- an edge whose character changed (a type-only
-        import that gained a runtime reference) must not keep the stale
-        annotation, or the first ingest would pin it forever.
-
-        Like `_upsert_entity`, skips the write entirely when nothing
-        differs: `observed_at` here is last-CHANGED, not last-seen. See
-        that method for the measurement and for why no consumer needed
-        last-seen. `relations_sync_fleet_upd` has no column restriction
-        and joins `entities` twice on every update, so a no-op re-stamp
-        here cost even more than on the entity side.
+        `attributes=None` clears an existing annotation — scip relies on
+        it to upgrade a type-only import to a runtime one. See
+        `entity_projection.upsert_relation`.
         """
-        import json
-        from db_utils import execute, query_one
-        attrs_json = json.dumps(attributes) if attributes else None
-        existing = query_one(
-            """SELECT id, attributes_json FROM relations
-                WHERE from_entity_id=? AND kind=? AND to_entity_id=?""",
-            (from_id, kind, to_id),
-        )
-        if existing:
-            if attrs_json == existing['attributes_json']:
-                return False
-            execute(
-                """UPDATE relations
-                      SET observed_at = datetime('now'),
-                          attributes_json = ?
-                    WHERE id = ?""",
-                (attrs_json, existing['id']),
-            )
-            return False
-        execute(
-            """INSERT INTO relations
-                   (from_entity_id, kind, to_entity_id, source_authority,
-                    attributes_json)
-                 VALUES (?, ?, ?, ?, ?)""",
-            (from_id, kind, to_id, authority, attrs_json),
-        )
-        return True
+        return entity_projection.upsert_relation(
+            from_id, kind, to_id, authority, attributes=attributes).inserted
 
     @staticmethod
     def _scip_ref_is_runtime(scip_sym: str) -> bool:
@@ -8480,26 +8550,12 @@ WantedBy=timers.target
         return '#' not in descriptor
 
     def _entity_id(self, kind: str, external_ref: str) -> Optional[int]:
-        from db_utils import query_one
-        row = query_one(
-            "SELECT id FROM entities WHERE kind=? AND external_ref=?",
-            (kind, external_ref),
-        )
-        return row['id'] if row else None
+        return entity_projection.entity_id(kind, external_ref)
 
     def _commit_ref_from_id(self, commit_id: int) -> Optional[str]:
         """Build the (project_slug/commit_hash) external_ref for a
         vcs_commits row."""
-        from db_utils import query_one
-        row = query_one(
-            """SELECT p.slug, c.commit_hash
-                 FROM vcs_commits c
-                 JOIN vcs_branches b ON b.id = c.branch_id
-                 JOIN projects p     ON p.id = b.project_id
-                WHERE c.id = ?""",
-            (commit_id,),
-        )
-        return f"{row['slug']}/{row['commit_hash']}" if row else None
+        return entity_projection.commit_ref(commit_id)
 
 
 def register(cli):

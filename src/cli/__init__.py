@@ -65,8 +65,9 @@ from cli.commands import (
     file, tutorial, dev, deploy_history,
     reports, edit, source, intent, entity, handoff, tool, provenance,
     reconcile, summary, hygiene, sync, claims, reload, nix_store,
-    device,
+    device, impact, verify, context,
 )
+from cli.commands import test as test_cmd
 from cli.core import cli
 
 
@@ -340,6 +341,26 @@ def register_all():
     device.register(cli)
     tool.register(cli)
     provenance.register(cli)
+
+    # `impact` is the forward-looking sibling of `provenance`: the same
+    # graph, walked in the direction impact flows rather than the
+    # direction provenance came from. Registered next to it so the pair
+    # is discoverable together in `templedb --help`.
+    impact.register(cli)
+
+    # `verify` consumes impact (the affected set) and doctor (the check
+    # roster), so it registers after the first and is grouped with the
+    # second. It never replaces either: `doctor entities` stays the
+    # unconditional full pass, and `verify` is the one that has to argue
+    # for every check it skips.
+    verify.register(cli)
+
+    # `context` reads the same graph as the three above but answers for
+    # an agent rather than for an operator: not "what did this come
+    # from" or "what can it break", but "what should a run know before
+    # it starts". Registered last of the four because it cites the
+    # others in its own `verification-step` facet.
+    context.register(cli)
     reconcile.register(cli)
     summary.register(cli)
     hygiene.register(cli)
@@ -354,6 +375,17 @@ def register_all():
     # is the only backfill and `_record_nix_generation` on the switch path
     # was the only other writer of nix_generations.
     nix_store.register(cli)
+
+    # `test` has exactly the same history as `nix` above: a full
+    # register() written and never called, so `templedb test` has never
+    # existed -- the runner was reachable only by importing `run_tests`
+    # in-process or through run_tests.sh. That is why nothing noticed
+    # that its revision pin was `ORDER BY commit_timestamp DESC LIMIT 1`
+    # over the whole project: the command that would have shown you was
+    # not wired up. Registered under the alias `test_cmd` because the
+    # bare name would read as the stdlib-adjacent `test` package at the
+    # top of this module.
+    test_cmd.register(cli)
 
     # Lazy imports for optional modules
     try:

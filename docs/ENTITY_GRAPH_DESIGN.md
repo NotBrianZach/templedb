@@ -5,6 +5,13 @@ The Phase 3 knowledge-graph substrate for TempleDB. Companion to
 AST-driven config compiler. This doc names the framework that Phase 3
 onward is built on, so future decisions apply it consistently.
 
+Two companions on the implementation side:
+[`INGEST_ADAPTERS.md`](INGEST_ADAPTERS.md) is empirical about what each
+adapter reads, and [`ENTITY_PROJECTION.md`](ENTITY_PROJECTION.md)
+documents the single module every node and edge is written through —
+identity, authority, observation-vs-derivation time, idempotency and
+failure, stated as contracts with tests that can fail.
+
 The framing is borrowed from category theory. Don't be alarmed if you
 don't know the math — the vocabulary is descriptive, not prescriptive,
 and it maps onto ordinary DB concepts in a straightforward way.

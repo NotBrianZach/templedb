@@ -108,6 +108,27 @@
               src/cli/commands/agent.py
               src/gui_pages/dashboard.py
               src/nix_ast_parser.py
+              # Every write to `entities`/`relations` goes through this.
+              # Absent from the build, `ingest`, `doctor entities` and
+              # `assert_claim` all ImportError at runtime.
+              src/entity_projection.py
+              # `cli/__init__.py` imports `impact` eagerly at module
+              # level, so an unpublished impact module does not degrade
+              # `templedb impact` -- it breaks every command.
+              src/cli/commands/impact.py
+              src/services/impact_service.py
+              # Same eager-import hazard, one module further along:
+              # `verify` is imported at module level by cli/__init__.py
+              # and itself imports impact_service and the doctor roster.
+              src/cli/commands/verify.py
+              src/services/verification_service.py
+              # Third in the same eager-import chain. `context` is also
+              # the MCP server's `templedb_agent_context` backend, so an
+              # unpublished copy breaks the agent bridge as well as the
+              # CLI.
+              src/cli/commands/context.py
+              src/services/agent_context.py
+              src/services/context_eval.py
               src/services/config_compiler.py
               src/services/nix_store_service.py
             )

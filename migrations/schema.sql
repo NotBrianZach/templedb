@@ -349,6 +349,49 @@ CREATE TABLE IF NOT EXISTS checkouts (
     UNIQUE(project_id, checkout_path)
 );
 
+-- Migration 159. Claim-to-claim support: the transitive half of the
+-- calculus. `Claim --depends-on--> Claim` was declared in
+-- CLAIMS_AND_WARRANTS.md's edge table and had 0 writers and 0 rows.
+-- See migrations/159_claim_calculus.sql and docs/CLAIMS_CALCULUS.md.
+CREATE TABLE IF NOT EXISTS claim_antecedents (
+    id              INTEGER PRIMARY KEY,
+    justification_id INTEGER NOT NULL
+                      REFERENCES claim_justifications(id) ON DELETE CASCADE,
+    antecedent_claim_id INTEGER NOT NULL
+                      REFERENCES claims(id) ON DELETE CASCADE,
+    antecedent_status_at_declaration TEXT,
+    observed_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(justification_id, antecedent_claim_id)
+);
+
+-- Migration 159. The PREDICATE, never its value: a stored
+-- applicability flag is the `valid` boolean CLAIMS_AND_WARRANTS.md
+-- refuses, one level up. Inapplicability is a third truth value — the
+-- question does not arise — not a soft false.
+CREATE TABLE IF NOT EXISTS claim_applicability (
+    claim_id        INTEGER PRIMARY KEY REFERENCES claims(id)
+                      ON DELETE CASCADE,
+    predicate_kind  TEXT NOT NULL,
+    predicate_args_json TEXT,
+    declared_by     TEXT NOT NULL,
+    declared_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Migration 159. Rebutting defeat: another claim asserts the negation.
+-- Distinct from claim_evidence.role='undercuts', which attacks the
+-- inference rather than the conclusion. Symmetric, so one row covers
+-- both directions; declared, never inferred from statement text.
+CREATE TABLE IF NOT EXISTS claim_contradictions (
+    id              INTEGER PRIMARY KEY,
+    claim_id        INTEGER NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    other_claim_id  INTEGER NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    note            TEXT NOT NULL,
+    declared_by     TEXT NOT NULL,
+    observed_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK (claim_id <> other_claim_id),
+    UNIQUE(claim_id, other_claim_id)
+);
+
 CREATE TABLE IF NOT EXISTS claim_evidence (
     id              INTEGER PRIMARY KEY,
     claim_id        INTEGER NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
@@ -371,7 +414,41 @@ CREATE TABLE IF NOT EXISTS claim_evidence (
     evidence_hash   TEXT,
 
     observed_at     TEXT NOT NULL DEFAULT (datetime('now')),
+
+    -- Migration 159. Which route this part belongs to. NULL is a named
+    -- reading, not "unassigned": every pre-159 row keeps NULL and those
+    -- rows constitute the claim's synthesised 'default' justification.
+    -- Declared here rather than appended after the UNIQUE clause the way
+    -- test_runs.commit_id was — SQLite requires every column definition
+    -- to precede the table constraints, and appending after one is a
+    -- syntax error rather than a silently different table.
+    justification_id INTEGER REFERENCES claim_justifications(id)
+                      ON DELETE CASCADE,
+
     UNIQUE(claim_id, evidence_kind, evidence_ref)
+);
+
+-- Migration 159. The OR layer: an alternative, independently
+-- sufficient route from evidence to claim. `claim_evidence` rows
+-- pointing at one justification are the AND layer within that route;
+-- rows with justification_id NULL are the synthesised 'default'
+-- justification, which is how every pre-159 claim gets a status with
+-- no backfill. See docs/CLAIMS_CALCULUS.md.
+CREATE TABLE IF NOT EXISTS claim_justifications (
+    id              INTEGER PRIMARY KEY,
+    claim_id        INTEGER NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    label           TEXT NOT NULL,
+    warrant_kind    TEXT NOT NULL,
+    warrant_gloss   TEXT,
+    independence    TEXT NOT NULL DEFAULT 'unassessed'
+                      CHECK (independence IN ('unassessed',
+                                              'independent',
+                                              'shared-cause')),
+    independence_note TEXT,
+    asserted_by     TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(claim_id, label)
 );
 
 CREATE TABLE IF NOT EXISTS claims (
@@ -2339,6 +2416,46 @@ CREATE TABLE IF NOT EXISTS tags (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Migration 158. What a test run actually executed: the content digest
+-- of the tree, who owned it, the environment, and whether a revision
+-- was earned or merely guessed. See docs/EXECUTION_IDENTITY.md and
+-- migrations/158_test_run_identity.sql for the full reasoning.
+CREATE TABLE IF NOT EXISTS test_run_identity (
+    test_run_id       INTEGER PRIMARY KEY
+                        REFERENCES test_runs(id) ON DELETE CASCADE,
+    project_id        INTEGER NOT NULL
+                        REFERENCES projects(id) ON DELETE CASCADE,
+    tree_path         TEXT NOT NULL,
+    tree_kind         TEXT,
+    tree_digest       TEXT,
+    tree_digest_after TEXT,
+    file_count        INTEGER,
+    manifest_json     TEXT,
+    manifest_truncated INTEGER NOT NULL DEFAULT 0,
+    checkout_id       INTEGER REFERENCES checkouts(id) ON DELETE SET NULL,
+    session_id        INTEGER REFERENCES vcs_sessions(id) ON DELETE SET NULL,
+    branch_id         INTEGER REFERENCES vcs_branches(id) ON DELETE SET NULL,
+    branch_name       TEXT,
+    host_name         TEXT NOT NULL,
+    env_digest        TEXT,
+    env_json          TEXT,
+    deps_json         TEXT,
+    resolution        TEXT NOT NULL CHECK (resolution IN (
+                          'matched-commit',
+                          'dirty',
+                          'mutated',
+                          'head-not-snapshot',
+                          'untracked-tree',
+                          'no-commits',
+                          'unresolved')),
+    resolution_detail TEXT,
+    dirty_file_count  INTEGER NOT NULL DEFAULT 0,
+    sample_dirty_json TEXT,
+    concurrent_commits INTEGER NOT NULL DEFAULT 0,
+    captured_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    verified_at       TEXT
+);
+
 CREATE TABLE IF NOT EXISTS test_runs (
     id INTEGER PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -2390,6 +2507,38 @@ CREATE TABLE IF NOT EXISTS unmaintained_columns_baseline (
     accepted_at           TEXT NOT NULL DEFAULT (datetime('now')),
     reason                TEXT,
     UNIQUE(table_name, column_name)
+);
+
+-- Content-addressed execution inputs for invariant checks: what a
+-- verdict was observed against, so a later run can tell whether it still
+-- applies without appealing to the clock. See
+-- migrations/160_verification_inputs.sql for the full reasoning, and
+-- docs/INCREMENTAL_VERIFICATION.md for the semantics.
+--
+-- `execution` is the column to read first: 'computed' rows describe an
+-- observation and point at the invariant_checks row it wrote, 'reused'
+-- rows describe a DECISION not to observe and carry
+-- invariant_check_id IS NULL by construction.
+CREATE TABLE IF NOT EXISTS verification_inputs (
+    id                  INTEGER PRIMARY KEY,
+    check_name          TEXT NOT NULL,
+    invariant_check_id  INTEGER REFERENCES invariant_checks(id)
+                          ON DELETE CASCADE,
+    input_digest        TEXT NOT NULL,
+    components_json     TEXT NOT NULL,
+    env_digest          TEXT NOT NULL,
+    code_digest         TEXT NOT NULL,
+    footprint_version   INTEGER NOT NULL DEFAULT 1,
+    status              TEXT NOT NULL
+                          CHECK (status IN ('ok', 'violated', 'error')),
+    issue_count         INTEGER NOT NULL DEFAULT 0,
+    execution           TEXT NOT NULL DEFAULT 'computed'
+                          CHECK (execution IN ('computed', 'reused')),
+    reused_from         INTEGER REFERENCES verification_inputs(id)
+                          ON DELETE SET NULL,
+    decided_at          TEXT NOT NULL DEFAULT (datetime('now')),
+    digest_ms           INTEGER,
+    host_name           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS vcs_branches (
@@ -3586,6 +3735,35 @@ FROM edit_sessions es
 JOIN projects p ON p.id = es.project_id
 WHERE (julianday('now') - julianday(es.started_at)) * 24 > 24;
 
+-- `revision_confidence` is the column worth having: 'legacy' means
+-- nobody captured an identity, which is a different fact from an
+-- identity that came out 'unresolved'.
+CREATE VIEW IF NOT EXISTS test_run_evidence AS
+SELECT tr.id                            AS test_run_id,
+       p.slug                           AS project_slug,
+       tr.total_tests                   AS total_tests,
+       tr.passed                        AS passed,
+       tr.failed                        AS failed,
+       tr.duration_ms                   AS duration_ms,
+       tr.created_at                    AS created_at,
+       tr.commit_id                     AS commit_id,
+       substr(vc.commit_hash, 1, 12)    AS revision,
+       COALESCE(ti.resolution, 'legacy') AS revision_confidence,
+       ti.tree_path                     AS tree_path,
+       ti.tree_kind                     AS tree_kind,
+       ti.tree_digest                   AS tree_digest,
+       ti.env_digest                    AS env_digest,
+       ti.host_name                     AS host_name,
+       ti.session_id                    AS session_id,
+       ti.branch_name                   AS branch_name,
+       ti.dirty_file_count              AS dirty_file_count,
+       ti.concurrent_commits            AS concurrent_commits,
+       ti.resolution_detail             AS resolution_detail
+  FROM test_runs tr
+  JOIN projects p           ON p.id = tr.project_id
+  LEFT JOIN vcs_commits vc  ON vc.id = tr.commit_id
+  LEFT JOIN test_run_identity ti ON ti.test_run_id = tr.id;
+
 CREATE VIEW IF NOT EXISTS v_domain_dns_overview AS
 SELECT
     p.slug as project_slug,
@@ -3854,11 +4032,29 @@ CREATE INDEX IF NOT EXISTS idx_checkouts_active ON checkouts(is_active);
 
 CREATE INDEX IF NOT EXISTS idx_checkouts_project ON checkouts(project_id);
 
+-- Migration 159. Reverse walk: "what depends on this claim", which is
+-- what `claims explain` needs to say who falls with a defeat.
+CREATE INDEX IF NOT EXISTS idx_claim_antecedents_antecedent
+    ON claim_antecedents(antecedent_claim_id);
+
+CREATE INDEX IF NOT EXISTS idx_claim_antecedents_justification
+    ON claim_antecedents(justification_id);
+
+CREATE INDEX IF NOT EXISTS idx_claim_contradictions_other
+    ON claim_contradictions(other_claim_id);
+
 CREATE INDEX IF NOT EXISTS idx_claim_evidence_claim
     ON claim_evidence(claim_id);
 
+CREATE INDEX IF NOT EXISTS idx_claim_evidence_justification
+    ON claim_evidence(justification_id)
+    WHERE justification_id IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_claim_evidence_source
     ON claim_evidence(evidence_kind, evidence_ref);
+
+CREATE INDEX IF NOT EXISTS idx_claim_justifications_claim
+    ON claim_justifications(claim_id);
 
 CREATE INDEX IF NOT EXISTS idx_claims_scope
     ON claims(project_id, commit_id);
@@ -4118,6 +4314,19 @@ CREATE INDEX IF NOT EXISTS idx_invariant_checks_name_time
 CREATE INDEX IF NOT EXISTS idx_invariant_checks_violated
     ON invariant_checks(status, ran_at DESC)
     WHERE status IN ('violated', 'error');
+
+CREATE INDEX IF NOT EXISTS idx_verification_inputs_lookup
+    ON verification_inputs(check_name, input_digest, env_digest,
+                           code_digest, execution, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_verification_inputs_check_row
+    ON verification_inputs(invariant_check_id);
+
+CREATE INDEX IF NOT EXISTS idx_test_run_identity_digest
+    ON test_run_identity (tree_digest);
+
+CREATE INDEX IF NOT EXISTS idx_test_run_identity_resolution
+    ON test_run_identity (resolution, captured_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_migration_history_applied_at
     ON migration_history(applied_at DESC);

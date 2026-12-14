@@ -164,7 +164,7 @@ def undercut_claim(project_id: int,
     if not _ready() or not commit_id:
         return None
     try:
-        from db_utils import execute, query_one
+        from db_utils import query_one
         row = query_one(
             "SELECT id FROM claims WHERE project_id=? AND commit_id=? "
             "AND statement=?",
@@ -172,34 +172,100 @@ def undercut_claim(project_id: int,
         )
         if not row:
             return None
-        claim_id = row["id"]
-        for ev in evidence:
-            execute(
-                """INSERT INTO claim_evidence
-                       (claim_id, evidence_kind, evidence_ref, role,
-                        evidence_hash)
-                     VALUES (?, ?, ?, 'undercuts', ?)
-                   ON CONFLICT(claim_id, evidence_kind, evidence_ref)
-                     DO UPDATE SET
-                       observed_at   = datetime('now'),
-                       role          = 'undercuts',
-                       evidence_hash = excluded.evidence_hash""",
-                (claim_id, ev["kind"], str(ev["ref"]), ev.get("hash")),
-            )
-            target = _entity_id(ev["kind"], str(ev["ref"]))
-            if target is None and ev["kind"] in _EVIDENCE_KINDS:
-                target = _upsert_entity(
-                    ev["kind"], str(ev["ref"]),
-                    _EVIDENCE_KINDS[ev["kind"]](str(ev["ref"])),
-                    sync_scope='machine-local')
-            # A distinct edge kind, not 'rests-on'. A claim does not rest
-            # on the thing that defeats it, and collapsing the two would
-            # make `entity explore` show a contradiction as support.
-            _link(_entity_id("Claim", str(claim_id)), "defeated-by", target)
-        return claim_id
+        _attach_defeater(row["id"], evidence)
+        return row["id"]
     except Exception as e:
         logger.debug(f"claim not undercut ({statement!r}): {e}")
         return None
+
+
+def undercut_claims_by_warrant(project_id: int,
+                               commit_id: int,
+                               warrant_kind: str,
+                               evidence: Iterable[dict] = ()) -> List[int]:
+    """Undercut every claim of one warrant kind at this revision.
+
+    The counterpart `undercut_claim` could not express. It matches on the
+    exact statement, which works for doctor -- "invariant <name> holds"
+    is a fixed string -- and cannot work for a producer whose statement
+    embeds what it measured. The test runner's statement names the test
+    count and the tree it ran against, so a green run of 1,539 tests and
+    a red run of 1,540 produce different statements at the same commit
+    and the red one had no claim to find. The result was the asymmetry
+    the defeater work was supposed to close, surviving in the one
+    producer `CLAIMS_AND_WARRANTS.md` names first: a passing claim at
+    revision R outliving a failing run at the same R, because the
+    failure's statement did not spell itself the same way.
+
+    `warrant_kind` is the right key because it is what the warrant
+    registry will dispatch on in phase 2 -- a claim and its defeater
+    agree about the *rule* being appealed to even when they disagree
+    about the measurement.
+
+    Returns the ids undercut, empty when nothing was asserted here. A
+    proposition nobody made needs no defeater, and saying so is not an
+    error.
+    """
+    if not _ready() or not commit_id:
+        return []
+    try:
+        from db_utils import query_all
+        rows = query_all(
+            "SELECT id FROM claims WHERE project_id=? AND commit_id=? "
+            "AND warrant_kind=?",
+            (project_id, commit_id, warrant_kind),
+        )
+        evidence = list(evidence)
+        out = []
+        for row in rows:
+            _attach_defeater(row["id"], evidence)
+            out.append(row["id"])
+        return out
+    except Exception as e:
+        logger.debug(f"claims not undercut ({warrant_kind}): {e}")
+        return []
+
+
+def _attach_defeater(claim_id: int, evidence: Iterable[dict]) -> None:
+    """Write the undercutting evidence rows and the graph edge.
+
+    Shared by both undercut entry points so the two cannot drift on the
+    part that matters -- which role is written and which edge kind the
+    graph gets.
+    """
+    from db_utils import execute
+    for ev in evidence:
+        execute(
+            """INSERT INTO claim_evidence
+                   (claim_id, evidence_kind, evidence_ref, role,
+                    evidence_hash)
+                 VALUES (?, ?, ?, 'undercuts', ?)
+               ON CONFLICT(claim_id, evidence_kind, evidence_ref)
+                 DO UPDATE SET
+                   observed_at   = datetime('now'),
+                   role          = 'undercuts',
+                   evidence_hash = excluded.evidence_hash""",
+            (claim_id, ev["kind"], str(ev["ref"]), ev.get("hash")),
+        )
+        target = _entity_id(ev["kind"], str(ev["ref"]))
+        if target is None and ev["kind"] in _EVIDENCE_KINDS:
+            target = _upsert_entity(
+                ev["kind"], str(ev["ref"]),
+                _EVIDENCE_KINDS[ev["kind"]](str(ev["ref"])))
+        # A distinct edge kind, not 'rests-on'. A claim does not rest
+        # on the thing that defeats it, and collapsing the two would
+        # make `entity explore` show a contradiction as support.
+        #
+        # Direction is Claim --defeated-by--> evidence, which is the
+        # inverse of the `TestRun --defeats--> Claim` row in
+        # CLAIMS_AND_WARRANTS.md's edge table. One relation, and the
+        # implemented direction wins: every other claim edge
+        # ('scoped-to', 'rests-on') leaves the claim, so emitting this
+        # one the other way would make a claim's defeaters the only
+        # thing `entity explore <Claim>` could not show without an
+        # inbound walk. The doc's table is corrected rather than the
+        # code.
+        _link(_entity_id("Claim", str(claim_id)), "defeated-by", target)
 
 
 # ── Entity-graph mirroring ───────────────────────────────────────────
@@ -217,45 +283,54 @@ def undercut_claim(project_id: int,
 # duplicating.
 
 def _upsert_entity(kind: str, external_ref: str, label: Optional[str],
-                   authority: str = CLAIM_AUTHORITY,
-                   sync_scope: str = 'fleet') -> Optional[int]:
-    """Local mirror of EntityCommands._upsert_entity (src/cli/commands/entity.py)
-    — a service importing a CLI class would be the wrong direction."""
-    from db_utils import execute, query_one
-    existing = query_one(
-        "SELECT id FROM entities WHERE kind=? AND external_ref=?",
-        (kind, external_ref))
-    if existing:
-        execute("UPDATE entities SET label = COALESCE(?, label), "
-                "observed_at = datetime('now') WHERE id = ?",
-                (label, existing["id"]))
-        return existing["id"]
-    execute("""INSERT INTO entities
-                   (kind, external_ref, source_authority, label, sync_scope)
-                 VALUES (?, ?, ?, ?, ?)""",
-            (kind, external_ref, authority, label, sync_scope))
-    row = query_one("SELECT id FROM entities WHERE kind=? AND external_ref=?",
-                    (kind, external_ref))
-    return row["id"] if row else None
+                   authority: str = CLAIM_AUTHORITY) -> Optional[int]:
+    """Project a node this module is responsible for. Returns its id.
+
+    Was a hand-copied mirror of `EntityCommands._upsert_entity`, on the
+    reasoning that "a service importing a CLI class would be the wrong
+    direction". The direction was right and the copy was not: both now
+    call `entity_projection`, which sits below both. Two consequences
+    the copy had drifted into, and what they cost:
+
+      * It re-stamped `observed_at` with no change detection, which the
+        CLI half stopped doing on 2026-10-31 after measuring the cost —
+        `entities_sync_fleet_upd` fires on ANY update of a fleet-scoped
+        row and ships a cr-sqlite CRDT change to every peer. Every
+        `assert_claim` rewrote its Claim node, its Commit node and each
+        evidence node; `doctor entities` asserts ~45 claims per run,
+        hourly.
+      * It took `sync_scope` as a per-call argument defaulting to
+        'fleet', with the agreement against `_SYNC_SCOPES` held together
+        by a comment. The scope now comes from the one table, so adding
+        an evidence kind to `_EVIDENCE_KINDS` cannot land it
+        fleet-scoped by omission.
+
+    PRESERVE, not ADOPT: this upserts a `Commit` node that `ingest git`
+    owns, and asserting a claim must not relabel git's node as
+    templedb's.
+    """
+    import entity_projection
+    return entity_projection.upsert_entity(
+        kind, external_ref, authority, label=label,
+        on_conflict_authority=entity_projection.PRESERVE).entity_id
 
 
 def _entity_id(kind: str, external_ref: str) -> Optional[int]:
-    from db_utils import query_one
-    row = query_one("SELECT id FROM entities WHERE kind=? AND external_ref=?",
-                    (kind, external_ref))
-    return row["id"] if row else None
+    import entity_projection
+    return entity_projection.entity_id(kind, external_ref)
 
 
 def _link(from_id: Optional[int], kind: str, to_id: Optional[int]) -> None:
-    if not from_id or not to_id:
-        return
-    from db_utils import execute
-    execute("""INSERT INTO relations
-                   (from_entity_id, kind, to_entity_id, source_authority)
-                 VALUES (?, ?, ?, ?)
-               ON CONFLICT(from_entity_id, kind, to_entity_id) DO UPDATE SET
-                   observed_at = datetime('now')""",
-            (from_id, kind, to_id, CLAIM_AUTHORITY))
+    """Refresh-or-create a claim edge, dropping unresolved endpoints.
+
+    `entity_projection.link` keeps the lenient endpoint handling and
+    adds change detection; the previous `ON CONFLICT DO UPDATE SET
+    observed_at` re-stamped every existing edge on every assertion, and
+    `relations_sync_fleet_upd` joins `entities` twice on every update,
+    so an edge re-stamp cost more than a node one.
+    """
+    import entity_projection
+    entity_projection.link(from_id, kind, to_id, CLAIM_AUTHORITY)
 
 
 def _evidence_label(table: str, ref: str, sql: str) -> Optional[str]:
@@ -336,16 +411,16 @@ def _mirror_to_graph(claim_id: int, project_id: int, commit_id: int,
         # resolves to None and drops the edge.
         #
         # Both are machine-local: a test run happened on this machine,
-        # an invariant check ran against this machine's database.
-        # Registered in EntityCommands._SYNC_SCOPES so
-        # machine_local_kinds_never_fleet_scope enforces it.
+        # an invariant check ran against this machine's database. That
+        # is declared once, in entity_projection.SYNC_SCOPES, and
+        # machine_local_kinds_never_fleet_scope enforces it from the
+        # same table — it used to be passed by hand here and merely
+        # *asserted* to agree with the table.
         for ev in evidence:
             kind, ref = ev["kind"], str(ev["ref"])
             target = _entity_id(kind, ref)
             if target is None and kind in _EVIDENCE_KINDS:
-                target = _upsert_entity(
-                    kind, ref, _EVIDENCE_KINDS[kind](ref),
-                    sync_scope='machine-local')
+                target = _upsert_entity(kind, ref, _EVIDENCE_KINDS[kind](ref))
             _link(cid, "rests-on", target)
     except Exception as e:
         logger.debug(f"claim {claim_id} not mirrored to graph: {e}")
@@ -360,6 +435,20 @@ def coverage(project_slug: str, limit: int = 200) -> List[dict]:
     revision is not false — it has simply stopped saying anything about
     the current one, which is the honest reading and the thing that lets
     old claims keep earning their keep.
+
+    `inputs_json` is returned because a claim's statement is no longer
+    the whole of its scope. A `tests-all-passed` claim now carries the
+    tree digest and environment digest it was asserted under, and a
+    reader who cannot see those cannot tell two claims apart that the
+    UNIQUE key deliberately keeps separate.
+
+    Known gap, deliberately not fixed here: `head` below is the newest
+    commit by timestamp, project-wide and visibility-blind — the same
+    guess migration 158 removed from the test runner's *pin*. It is not
+    the same question (coverage asks "is this claim about the current
+    revision", not "which revision did this work observe"), and
+    changing it would silently re-tag every claim in the table, so it is
+    named rather than quietly altered. See docs/EXECUTION_IDENTITY.md.
 
     `defeated` is the third state, and it is not the same as either.
     A claim that acquired undercutting evidence at its own revision is
@@ -379,6 +468,7 @@ def coverage(project_slug: str, limit: int = 200) -> List[dict]:
                c.statement,
                c.warrant_kind,
                c.host_name,
+               c.inputs_json,
                c.asserted_by,
                c.report_ref,
                c.created_at,

@@ -141,15 +141,35 @@ long form.
 
 ## If you add an adapter
 
+The mechanical recipe — ref encoding, scope classification, counting,
+registration, prune discipline — is in
+[`ENTITY_PROJECTION.md`](ENTITY_PROJECTION.md), which documents the
+single module all adapters write through. What belongs here is the part
+specific to *observing*:
+
 1. **Say which layer it is.** If it reads a TempleDB table, it is a
    projection — do not describe it as observing an authority.
 2. **Tag `source_authority` with the authority of the underlying fact**,
    not with the adapter. A projection of `vcs_commits` is still git's
    fact.
-3. **Set `observed_at` from the observation, not the projection run.**
-   Otherwise re-projecting stale rows makes them look freshly confirmed,
-   which is the exact failure the two-layer split exists to prevent.
+3. **Do not try to set `observed_at` from the observation.** This item
+   used to say the opposite — "set it from the observation, not the
+   projection run" — and the code has never done that and now
+   deliberately does not. `observed_at` means **last-CHANGED**: the
+   projection layer skips the write entirely when nothing differs, which
+   is what makes a no-op re-ingest free rather than a cr-sqlite
+   replication event per row.
+
+   The concern behind the old wording is real and the fix is elsewhere.
+   "Re-projecting stale rows makes them look freshly confirmed" is
+   answered by the timestamp not moving at all when nothing changed, and
+   by per-authority freshness living in `ingestion_runs` where `summary`
+   and `ingest history` read it. A fresh `observed_at` means the row
+   changed; it has never meant the fact was re-checked against its
+   authority, and only `doctor entities` and `reconcile` do that.
 4. **Bump `adapter_version`** so fleet drift stays visible.
 5. **Put it in its own module** if it exceeds a few hundred lines.
    `entity.py` is already past the point where the isolation claim is
-   true.
+   true. As of 2026-12-13 the projection primitives and the sync-scope
+   table have moved out to `src/entity_projection.py`; the nine adapters
+   themselves have not.

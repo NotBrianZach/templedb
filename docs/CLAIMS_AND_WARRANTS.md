@@ -5,6 +5,27 @@
 not built. Migration 116 needs a publish + nix rebuild before it applies;
 until then every code path here no-ops silently.
 
+**The reading layer is implemented too** (migration 159,
+`services/claim_calculus.py`, `templedb claims status` / `claims explain`)
+and is a separate document: [CLAIMS_CALCULUS.md](CLAIMS_CALCULUS.md). It
+sits between phase 1 and phase 2 — it labels the *structure* of support
+without re-evaluating any warrant — and it exists because phase 1's flat
+evidence bag reports six genuinely different situations as one of three,
+five of them in the reassuring direction. Everything below still holds;
+the calculus adds the AND/OR layer, claim-to-claim support, a computed
+applicability predicate, and rebutting defeat, and changes nothing about
+how evidence is stored.
+
+**A third axis exists as of migration 160**:
+[INCREMENTAL_VERIFICATION.md](INCREMENTAL_VERIFICATION.md) records what a
+doctor observation was taken *against*, content-addressed, so
+`templedb claims stale` can answer "have the inputs this claim's
+evidence rests on moved" — which is neither coverage (a revision
+question) nor status (a support-structure question), and does not follow
+from either. The same document explains why a reused verdict asserts no
+claim: a cache hit is not an observation, and minting a claim from one
+would be exactly the unearned scope this document exists to prevent.
+
 ## The problem
 
 A TempleDB report says:
@@ -78,12 +99,29 @@ Claim-to-claim edges need no new table — claims are mirrored as
 | `Claim --rests-on--> AstBuild` | evidence that has an entity (written when one exists) |
 | `Report --asserts--> Claim` | a report cites this claim (optional) |
 | `Claim --depends-on--> Claim` | inherits the other's defeaters |
-| `TestRun --defeats--> Claim` | concrete contrary observation |
+| `Claim --defeated-by--> TestRun` | concrete contrary observation |
+
+The last row read `TestRun --defeats--> Claim` until the edge acquired a
+writer. The implemented direction wins: every other claim edge
+(`scoped-to`, `rests-on`) leaves the claim, so emitting this one inbound
+would make a claim's defeaters the only thing `entity explore <Claim>`
+could not show without walking backwards. Same relation, and one
+convention is worth more than the arrow reading better in prose.
 
 `depends-on` is what makes "this fixes the bug" tractable: the broad
 claim depends on the narrow one ("test T passes at R"), and when the
 narrow one loses coverage so does the broad one, transitively, without
 anyone restating either.
+
+That paragraph described something that did not exist until migration
+159. `depends-on` had **zero writers and zero rows** — the transitive
+half of the design was a sentence. Its authority is now
+`claim_antecedents`, per *justification* rather than per claim (a
+dependency belongs to one argument, not to the claim as a whole), and the
+graph edge above is written from there as a mirror. A second edge kind,
+`Claim --contradicts--> Claim`, is new in 159 and is the only claim edge
+emitted in both directions, because the relation genuinely has no
+preferred end. See [CLAIMS_CALCULUS.md](CLAIMS_CALCULUS.md).
 
 ## Why there is no `valid` flag
 
@@ -117,6 +155,23 @@ no "the suite fails" claim to make. Both are best-effort and wrapped so
 that a claims failure can never fail the work that produced the
 evidence. Hand-authored claims are the exception, not the mechanism.
 
+**Where the `commit_id` comes from matters more than this table
+suggests.** Asserting automatically is only as good as the scope the
+asserting path hands down, and both rows above were handing down
+`ORDER BY commit_timestamp DESC LIMIT 1` — the newest commit in the
+project, chosen without looking at what was actually executed.
+`test_runner` no longer does: it captures the tree's content digest,
+branch, session, host and environment *before* the suite and pins a
+revision only when the bytes verify against one, recording the run
+unpinned otherwise. See
+[EXECUTION_IDENTITY.md](EXECUTION_IDENTITY.md). `ast_build_service`
+still does, and that document says why its fix is a different fix.
+
+A failing run also now *undercuts* a passing claim at the same revision,
+via `undercut_claims_by_warrant` — keyed on `warrant_kind`, because the
+runner's statement embeds the test count and so a red run's statement
+never matched the green one's.
+
 ## Phase 2: warrant checking
 
 A warrant kind names a predicate over `(claim, its evidence)`. Phase 1
@@ -130,7 +185,7 @@ answer.
 
 | `warrant_kind` | Predicate |
 |---|---|
-| `tests-all-passed` | a `TestRun` evidence row has `failed = 0` and `commit_id = claims.commit_id` — checkable now, via migration 115 |
+| `tests-all-passed` | a `TestRun` evidence row has `failed = 0` and `commit_id = claims.commit_id` — checkable now, via migration 115, and since migration 158 also that the run's `test_run_identity.resolution` is `matched-commit`, which is what makes the `commit_id` equality mean anything. The doctor check `test_claims_rest_on_verified_runs` already enforces both. |
 | `build-exit-zero` | an `AstBuild` row has `nix_buildable = 1`, matching `host_name`, and `ast_snapshot_hash` equal to the AST state at `claims.commit_id` — **not yet checkable** |
 | `file-content-is` | the blob for a path at `claims.commit_id` hashes to the value in `inputs_json` |
 | `asserted` | no predicate, ever. An agent's say-so, recorded as such so it stays distinguishable from a checked claim. |
@@ -166,10 +221,30 @@ uncoupled.
 
 ## Remaining work
 
-1. Publish + nix rebuild so migrations 115 and 116 apply.
-2. Populate `ast_builds.ast_snapshot_hash` — unblocks `build-exit-zero`.
+1. Publish + nix rebuild so migrations 115, 116 and 159 apply.
+2. Populate `ast_builds.ast_snapshot_hash` — unblocks `build-exit-zero`,
+   and is also what would give the build producer the execution identity
+   the test producer now has. Two gaps, one cause; see
+   [EXECUTION_IDENTITY.md](EXECUTION_IDENTITY.md).
 3. Phase 2: `warrant_checks` + the checker registry + `templedb claims check`.
-4. No backfill of claims from existing report prose. An extraction pass
+4. One HEAD resolver with an explicit `visibility=` argument, shared by
+   `claims_service.coverage`, `test_runner.resolve_head_commit_id` and
+   `EntityCommands._claim_scope`. Migration 158 removed the
+   newest-timestamp guess from the test runner's *pin*; coverage and the
+   doctor scope still each answer "what is HEAD" their own way.
+5. A per-commit tree digest written on the commit path. Without it the
+   `matched-commit` verdict is a consistency check against the recorded
+   snapshot rather than an equality check against the commit's own tree —
+   `vcs_file_states` is a delta table and the ancestry needed to fold it
+   is fragmented.
+6. Route-aware undercut writers. `undercut_claim` and
+   `undercut_claims_by_warrant` attach a defeater to the claim rather
+   than to the argument it attacks, because they predate justifications.
+   The calculus lifts that shape to the claim level so the existing
+   defeaters keep working, but which inference a failing run actually
+   cuts is information the producer has and currently discards. See
+   "Free-floating defeaters" in [CLAIMS_CALCULUS.md](CLAIMS_CALCULUS.md).
+7. No backfill of claims from existing report prose. An extraction pass
    would manufacture scopes that were never observed, which is the
    failure mode this design exists to prevent. Old reports stay
    claim-free until someone asserts against them by hand.

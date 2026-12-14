@@ -693,9 +693,28 @@ def _project_id_for(project_slug: str):
 
 
 def resolve_head_commit_id(project_id: int):
-    """Best-effort HEAD for a project, used to pin a test run to a revision.
+    """Newest commit in a project. **Not a revision pin — see below.**
 
-    Call this BEFORE the work whose revision it is meant to name.
+    Nothing in the runner calls this any more. It is kept because the
+    question "what is the newest commit in this project" is a real one
+    with a real answer, and because deleting it would lose the analysis
+    below; it is NOT kept as a fallback, and
+    test_execution_identity.py::test_the_runner_does_not_resolve_by_newest_commit
+    asserts that the pinning path never reaches it.
+
+    What it did wrong, and why a better version of it is not the fix:
+    this returns the newest commit *in the project*, chosen without
+    reference to the tree the tests run against. `templedb test` picks
+    that tree from an FHS deployment dir, `repo_url`, or the published
+    checkout -- three directories that can hold three different
+    contents -- and none of them was consulted. So the pin named a
+    revision the bytes under test might never have had, on a branch they
+    might not be on, from a session that might be private. Pinning now
+    starts from the tree and earns a commit by verifying the bytes
+    against it; see services/execution_identity.py.
+
+    Call it BEFORE the work if you call it at all. The original note is
+    worth keeping for the same reason:
 
     Not `vcs_branches.head_commit_id`, but the reason this docstring used
     to give for that is wrong and worth correcting rather than deleting:
@@ -718,7 +737,7 @@ def resolve_head_commit_id(project_id: int):
     wrong.
 
     Returns None for a project with no commits, or when project_id is
-    None — the run is still recorded, just unpinned.
+    None.
     """
     if project_id is None:
         return None
@@ -733,43 +752,68 @@ def resolve_head_commit_id(project_id: int):
 
 
 def save_test_run(project_slug: str, result: 'TestResult', duration_ms: int,
-                  output: str, commit_id=None):
-    """Save test run results to DB, pinned to the revision under test.
+                  output: str, commit_id=None, identity=None):
+    """Save a test run, pinned to a revision only when one was earned.
 
-    `commit_id` is required in practice and keyword-optional only so an
-    older caller fails loudly on the claim rather than silently writing
-    an unpinned row. **Resolve it before the suite runs, not here.**
+    `identity` is an `services.execution_identity.ExecutionIdentity`
+    captured before the suite ran and verified after it. It, and nothing
+    else, decides the revision: `identity.commit_id` is non-None only
+    for a `matched-commit` verdict, meaning the bytes on disk were
+    byte-identical to the recorded snapshot and every file the branch
+    head touched still carries what that commit wrote.
 
-    This function used to resolve HEAD itself, which put the read at
-    `start_time + duration_ms` — 40 to 120 seconds after the tests
-    actually started under `pytest -n 8`. Any commit landing in that
-    window became the revision the run was attributed to, and the
-    `tests-all-passed` claim was asserted against it: a green suite
-    certifying a commit it never saw. With several agent sessions
-    committing concurrently that is not a remote race. `run_tests`
-    already held `start_time`; it just was not used for anything but the
-    duration.
+    `commit_id` survives for callers predating the identity work. It is
+    recorded on the row, because a caller that resolved HEAD before its
+    own work has a real (if weaker) observation, but **it never founds a
+    claim**: a claim is a proposition the system stands behind, and
+    "the newest commit at the time" is not a statement about the bytes
+    that ran. When both are given, identity wins and the disagreement is
+    logged.
 
-    A clean run also asserts a `tests-all-passed` claim. Only a clean
-    one: a failing run stays in test_runs as evidence, but a claim is a
-    proposition the system stands behind, so there is no "the suite
-    fails" claim to make. Recording the claim is best-effort and never
-    affects whether the run itself was saved.
+    Three histories are worth keeping distinct here, and this function
+    is where they separate:
+
+      * `commit_id` set, identity `matched-commit` — the run names a
+        revision because the bytes were checked against it. Asserts.
+      * `commit_id` NULL, identity present — the run happened and we
+        know exactly what it ran (tree digest, host, environment); we
+        just cannot name a revision for it. Recorded in full, no claim.
+      * no identity row at all — a legacy row, or a caller that never
+        captured one. The `test_run_evidence` view reports those as
+        `legacy`, not `unresolved`, because nobody looking is different
+        from looking and not finding.
+
+    A clean run asserts `tests-all-passed`; a *failing* run at a
+    revision where such a claim exists now undercuts it, which it did
+    not before — see `claims_service.undercut_claims_by_warrant` for why
+    matching on the statement could not do that job. Both are
+    best-effort and never affect whether the run was saved.
     """
+    if identity is not None and commit_id is not None \
+            and identity.commit_id != commit_id:
+        logger.warning(
+            "test run for %s: caller passed commit_id=%s but the captured "
+            "identity resolved %s (%s); using the verified answer",
+            project_slug, commit_id, identity.commit_id, identity.resolution)
+    if identity is not None:
+        commit_id = identity.commit_id
+
     try:
         from db_utils import execute, query_one
         project = query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
         if not project:
             return
         if commit_id is None:
-            # No scope was handed down. Record the run — it is still a
-            # real observation — but leave it unpinned rather than
-            # inventing a revision for it now, which is the whole bug.
+            # Recorded, not invented. A run with no verified revision is
+            # still a real observation of a real tree; what it is not is
+            # evidence about a commit, and resolving one now would
+            # attribute it to whatever landed meanwhile.
             logger.warning(
-                "test run for %s recorded without a revision: the caller did "
-                "not resolve HEAD before the suite ran, and resolving it now "
-                "would attribute the result to whatever landed meanwhile",
-                project_slug)
+                "test run for %s recorded without a revision (%s): %s",
+                project_slug,
+                identity.resolution if identity is not None else 'no identity',
+                identity.resolution_detail if identity is not None
+                else 'the caller captured no execution identity')
         total = result.passed + result.failed
         run_id = execute(
             "INSERT INTO test_runs (project_id, commit_id, total_tests, passed, failed, duration_ms, output) VALUES (?,?,?,?,?,?,?)",
@@ -778,22 +822,70 @@ def save_test_run(project_slug: str, result: 'TestResult', duration_ms: int,
     except Exception:
         return
 
-    if result.failed or not total or not commit_id:
+    if identity is not None:
+        identity.persist(run_id)
+
+    if not total or not commit_id or identity is None:
         return
+
+    if result.failed:
+        # The asymmetry the defeater work left open in this producer. A
+        # verified failing run at revision R is the concrete contrary
+        # observation CLAIMS_AND_WARRANTS.md's edge table names, and
+        # until now a passing claim at R simply outlived it. Only on a
+        # verified identity: a failing run against a dirty tree says
+        # nothing about the commit, so defeating a claim with it would
+        # be the same unearned attribution in the other direction.
+        try:
+            from services.claims_service import undercut_claims_by_warrant
+            undercut_claims_by_warrant(
+                project_id=project["id"],
+                commit_id=commit_id,
+                warrant_kind="tests-all-passed",
+                evidence=[{"kind": "TestRun", "ref": str(run_id),
+                           "hash": identity.tree_digest}],
+            )
+        except Exception as e:
+            # Louder than its sibling earns, for the reason
+            # _undercut_invariant_claim gives: failing to attach a
+            # defeater leaves a claim asserting something just observed
+            # to be false.
+            logger.warning("test-run defeater not attached for %s: %s",
+                           project_slug, e)
+        return
+
     try:
         from services.claims_service import assert_claim
         assert_claim(
             project_id=project["id"],
             commit_id=commit_id,
-            statement=f"{project_slug}: all {total} tests pass.",
+            # The statement carries its own scope. The old wording —
+            # "<slug>: all N tests pass." — collided under
+            # UNIQUE(project_id, commit_id, statement): the same suite
+            # run on two hosts, or against two different trees that
+            # happen to agree on the test count, upserted into one row
+            # whose host_name and inputs_json were whoever wrote last.
+            # Host and tree digest are what make it a different
+            # proposition, so they belong in the proposition.
+            statement=(f"{project_slug}: all {total} tests pass on "
+                       f"{identity.host_name} against tree "
+                       f"{(identity.tree_digest or '')[:12]}."),
             warrant_kind="tests-all-passed",
-            warrant_gloss=(f"a test_runs row at this revision recorded {total} "
-                           "tests with 0 failures; says nothing about coverage"),
+            warrant_gloss=(
+                f"a test_runs row recorded {total} tests with 0 failures "
+                f"against a tree verified byte-identical to this revision's "
+                f"recorded snapshot ({identity.resolution}); says nothing "
+                "about coverage, and nothing about untracked files or "
+                "dependencies outside the tree"),
             asserted_by="test_runner",
-            evidence=[{"kind": "TestRun", "ref": str(run_id)}],
+            host_name=identity.host_name,
+            inputs=identity.claim_inputs(),
+            evidence=[{"kind": "TestRun", "ref": str(run_id),
+                       "hash": identity.tree_digest}],
         )
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("claim not asserted for %s test run %s: %s",
+                       project_slug, run_id, e)
 
 
 # ── Structure tests (no server needed) ───────────────────────────────────────
@@ -987,8 +1079,35 @@ def start_flask_server(project_path: Path, port: int) -> ServerProcess:
 
 # ── Main runner ──────────────────────────────────────────────────────────────
 
-def run_tests(project_slug: str, project_path: Path, verbose=False, dry_run=False) -> bool:
-    """Run tests for a project. Returns True if all passed."""
+def capture_identity(project_slug: str, project_path: Path, tree_kind=None):
+    """Execution identity for a run about to start, or None.
+
+    Wrapped so the runner has one place that knows the service is
+    optional: a database predating migration 158 has no
+    `test_run_identity` table, and a run must not fail because its
+    provenance could not be recorded. The run is then saved unpinned,
+    which is the honest outcome rather than a degraded one.
+    """
+    try:
+        from services import execution_identity
+        return execution_identity.capture(project_slug, project_path,
+                                          tree_kind=tree_kind)
+    except Exception as e:
+        logger.warning("execution identity unavailable for %s: %s",
+                       project_slug, e)
+        return None
+
+
+def run_tests(project_slug: str, project_path: Path, verbose=False,
+              dry_run=False, tree_kind=None) -> bool:
+    """Run tests for a project. Returns True if all passed.
+
+    `tree_kind` lets the caller declare what `project_path` is when the
+    `checkouts` registry cannot say — specifically 'snapshot' for a tree
+    materialized by `execution_identity.materialize_snapshot`, which has
+    no registry row but whose provenance is known. Declaring it cannot
+    manufacture a revision: the identity still verifies the bytes.
+    """
     project_type = detect_project_type(project_path)
     print(f"Project: {project_slug}")
     print(f"Path:    {project_path}")
@@ -1008,10 +1127,16 @@ def run_tests(project_slug: str, project_path: Path, verbose=False, dry_run=Fals
     servers = []
     result = TestResult()
     start_time = time.time()
-    # Pin the revision under test BEFORE running anything. Resolved here
-    # and carried down to save_test_run, which used to read it itself
-    # after the suite finished — see that function for what that cost.
-    head_commit_id = resolve_head_commit_id(_project_id_for(project_slug))
+    # Capture what is about to run, BEFORE running it: the tree's content
+    # digest, the branch and session that own it, the host, the resolved
+    # test dependencies and the environment. A revision is pinned only if
+    # those verify against a commit — see services/execution_identity.py.
+    # This replaced `resolve_head_commit_id`, which named the newest
+    # commit in the project without looking at the tree at all.
+    identity = capture_identity(project_slug, project_path,
+                                tree_kind=tree_kind)
+    if identity is not None:
+        print(f"Identity: {identity.describe()}")
 
     try:
         # Try loading tests from DB first, fall back to hardcoded
@@ -1120,9 +1245,19 @@ def run_tests(project_slug: str, project_path: Path, verbose=False, dry_run=Fals
             srv.stop()
 
     duration_ms = int((time.time() - start_time) * 1000)
+    # Re-read the tree now that the servers are down. A digest that moved
+    # means something edited the files while they were under test, and
+    # the verdict is demoted to 'mutated' — the run is kept, the pin is
+    # not. See verify()'s docstring for why it deliberately does not
+    # re-resolve the commit.
+    if identity is not None:
+        identity.verify()
+        if not identity.is_verified:
+            print(f"Identity: unpinned — {identity.resolution}: "
+                  f"{identity.resolution_detail}")
     save_test_run(project_slug, result, duration_ms, "\n".join(
         f"{'PASS' if ok else 'FAIL'}: {name}" for name, ok in
         [(name, True) for name in [""] * result.passed] +
         [(name, False) for name, _ in result.errors]
-    ), commit_id=head_commit_id)
+    ), identity=identity)
     return result.summary()

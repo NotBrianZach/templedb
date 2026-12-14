@@ -198,10 +198,15 @@ COMMAND_GROUPS: Dict[str, tuple] = {
     'Storage & Sync': ('storage', 'sync'),
     'Entity graph & provenance': (
         'entity', 'ingest', 'provenance', 'intent', 'report', 'reports',
-        'claims', 'hygiene', 'tool', 'device',
+        'claims', 'hygiene', 'tool', 'device', 'impact',
     ),
-    'Health & Diagnostics': ('summary', 'status', 'doctor', 'reconcile'),
-    'AI & Collaboration': ('ai', 'handoff'),
+    'Health & Diagnostics': ('summary', 'status', 'doctor', 'verify',
+                             'reconcile', 'test'),
+    # `context` sits here rather than with the graph commands: it reads
+    # the same graph as `impact` and `provenance`, but its subjects are
+    # agent tasks and sessions and it answers for a run rather than for
+    # an operator.
+    'AI & Collaboration': ('ai', 'handoff', 'context'),
     'Admin & Interfaces': ('admin', 'gui', 'domain', 'tutorial', 'dev'),
 }
 
