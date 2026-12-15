@@ -132,11 +132,14 @@ class ProjectImporter:
     def _import_file_metadata(self, files: List[ScannedFile]):
         """Import file metadata into project_files table"""
         records = []
+        unknown_types: Dict[str, int] = {}
 
         for file in files:
             # Skip if file type not recognized
             if file.file_type not in self.file_types:
                 self.stats.files_skipped += 1
+                unknown_types[file.file_type] = \
+                    unknown_types.get(file.file_type, 0) + 1
                 continue
 
             # Get git info
@@ -163,6 +166,26 @@ class ProjectImporter:
             """, records, commit=False)
 
             self.stats.files_imported = len(records)
+
+        # A scan that found files and imported none is not an empty import,
+        # it is a broken one: `file_types` is the lookup the scanner's
+        # vocabulary is resolved through, and when a row is missing every
+        # file of that type is dropped. Reporting success here is how an
+        # import of 0-of-4 files came to print "Import complete". Raise
+        # inside the caller's transaction so nothing partial is committed.
+        if files and not records:
+            detail = ", ".join(f"{t}({n})" for t, n in sorted(unknown_types.items()))
+            raise RuntimeError(
+                f"import scanned {len(files)} file(s) and matched none: no "
+                f"file_types row for {detail or 'any scanned type'}. "
+                f"The table has {len(self.file_types)} type(s). Seed it with "
+                f"migrations/138_seed_scanner_file_types.sql (the scanner "
+                f"vocabulary) before importing."
+            )
+        if unknown_types:
+            detail = ", ".join(f"{t}({n})" for t, n in sorted(unknown_types.items()))
+            print(f"   ⚠ skipped {self.stats.files_skipped} file(s) with no "
+                  f"file_types row: {detail}")
 
     def _store_file_contents(self):
         """Store file contents and create versions"""

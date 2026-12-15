@@ -256,6 +256,12 @@ def register(cli):
 
     status_p = db_sub.add_parser('status', help='Show migration status')
     status_p.add_argument('--db-path', help='Database path (default: auto)')
+    status_p.add_argument(
+        '--from-db', action='store_true',
+        help='Read the migration list from the templedb project in the '
+             'database instead of the installed package, matching '
+             '`migrate --from-db`. Without it, status cross-checks the two '
+             'and warns when the database holds migrations the package lacks.')
     cli.commands['admin.db.status'] = db_cmd.status
 
     stamp_p = db_sub.add_parser('stamp',

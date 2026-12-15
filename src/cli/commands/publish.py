@@ -230,6 +230,48 @@ class PublishCommands(Command):
             # who aren't using per-session HEADs yet. Log and continue.
             logger.warning(f"Session-head reconciliation skipped: {e}")
 
+        # Say what was NOT published. publish_session_head only ever acts on
+        # the *calling* session, so commits made by other sessions keep
+        # `vcs_commits.session_id` set and stay outside the published view.
+        # Printing only the fast-forward made a partial publish read as a
+        # complete one: eight commits from six agent sessions, one cleared,
+        # and "Published to 1 mirror(s)" either way.
+        try:
+            from db_utils import query_all
+            rows = query_all(
+                "SELECT c.session_id, s.name, s.ended_at, COUNT(*) AS n "
+                "  FROM vcs_commits c "
+                "  LEFT JOIN vcs_sessions s ON s.id = c.session_id "
+                " WHERE c.project_id = ? AND c.session_id IS NOT NULL "
+                " GROUP BY c.session_id "
+                " ORDER BY (s.ended_at IS NULL), COUNT(*) DESC",
+                (proj["id"],))
+            stranded = [r for r in rows if r["ended_at"] is not None]
+            inflight = [r for r in rows if r["ended_at"] is None]
+
+            # Stranded is the actionable half: the owning session has ended,
+            # so nothing will ever publish these on their own. In-flight is
+            # ordinary work someone still holds. Reporting a single flat
+            # count conflated the two and read as noise.
+            if stranded:
+                total = sum(r["n"] for r in stranded)
+                print(f"  ⚠ Not published: {total} commit(s) stranded in "
+                      f"{len(stranded)} ended session(s)")
+                for r in stranded[:5]:
+                    label = r["name"] or f"session #{r['session_id']}"
+                    print(f"      {r['n']:>3}  {label} (ended "
+                          f"{str(r['ended_at'])[:10]})")
+                if len(stranded) > 5:
+                    print(f"      ... and {len(stranded) - 5} more session(s)")
+                print(f"    Recover with: templedb vcs session reconcile "
+                      f"-p {args.project} --session <id>")
+            if inflight:
+                total = sum(r["n"] for r in inflight)
+                print(f"  Not published: {total} commit(s) in "
+                      f"{len(inflight)} session(s) still active")
+        except Exception as e:
+            logger.warning(f"Unpublished-commit report skipped: {e}")
+
         # Step 2: Materialize to checkout (git repo for daemon + push).
         # Always force: publish IS the authoritative DB→checkout write.
         # The checkout is chmod'd read-only by lock_checkout(), so the

@@ -174,3 +174,43 @@ def test_import_empty_directory(clean_db_session):
         if project:
             execute("DELETE FROM projects WHERE id = ?", (project['id'],))
         shutil.rmtree(empty_dir, ignore_errors=True)
+
+
+@pytest.mark.integration
+@pytest.mark.unit
+def test_import_with_no_matching_file_types_raises(temp_project_dir: Path,
+                                                   clean_db_session):
+    """An import that matches zero files must fail, not report success.
+
+    Regression: `file_types` is the lookup the scanner's vocabulary is
+    resolved through. With the rows missing, every scanned file was
+    skipped, `files_imported` stayed 0, and `import_files` still printed
+    "Import complete" and returned normally -- a silent write failure
+    shaped exactly like a success. The scan finding files and the import
+    matching none of them is now a hard error.
+    """
+    from db_utils import execute, query_one
+
+    project_slug = f"test_notypes_{id(temp_project_dir)}"
+    execute("""
+        INSERT INTO projects (slug, name, repo_url, git_branch)
+        VALUES (?, ?, ?, 'main')
+    """, (project_slug, project_slug, str(temp_project_dir)))
+
+    # This project has no files imported yet, by construction.
+    rows = query_one("SELECT COUNT(*) AS c FROM project_files "
+                     "WHERE project_id = (SELECT id FROM projects WHERE slug = ?)",
+                     (project_slug,))
+    assert rows['c'] == 0
+
+    importer = ProjectImporter(project_slug, str(temp_project_dir))
+    importer.file_types = {}          # the state a missing seed produces
+
+    with pytest.raises(RuntimeError, match="matched none"):
+        importer.import_files()
+
+    # And nothing partial was committed.
+    after = query_one("SELECT COUNT(*) AS c FROM project_files "
+                      "WHERE project_id = (SELECT id FROM projects WHERE slug = ?)",
+                      (project_slug,))
+    assert after['c'] == 0, "failed import must leave no rows"

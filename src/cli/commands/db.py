@@ -68,8 +68,10 @@ class DBCommands(Command):
 
     def status(self, args) -> int:
         """Show migration status."""
+        import shutil
+        import tempfile
         from db_utils import DB_PATH
-        from migrator import Migrator
+        from migrator import Migrator, db_migration_filenames
 
         db_path = args.db_path or DB_PATH
 
@@ -78,8 +80,27 @@ class DBCommands(Command):
             print(f"  Create with: templedb admin db migrate")
             return 1
 
-        m = Migrator(db_path)
-        entries = m.status()
+        # `migrate` can source migrations from the DB; status could not, so
+        # the two answered the same question from different sets of files.
+        # A migration landed by `file set` but not yet in a rebuilt package
+        # is pending in fact and invisible here -- which is how status
+        # reported "118 applied, 0 pending" while 158/159/160 were waiting.
+        migrations_dir = None
+        tmpdir = None
+        if getattr(args, 'from_db', False):
+            from migrator import extract_migrations_from_db
+            tmpdir = tempfile.mkdtemp(prefix='templedb-migrations-')
+            migrations_dir = extract_migrations_from_db(db_path, Path(tmpdir))
+            n = len(list(Path(migrations_dir).glob('*.sql')))
+            print(f"Sourcing migrations from DB ({n} file(s)) rather than "
+                  f"the installed package")
+
+        try:
+            m = Migrator(db_path, migrations_dir=migrations_dir)
+            entries = m.status()
+        finally:
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
 
         pending = sum(1 for e in entries if not e["applied"])
         applied = sum(1 for e in entries if e["applied"])
@@ -95,9 +116,28 @@ class DBCommands(Command):
             else:
                 print(f"  [PENDING] {e['filename']}")
 
+        # Cross-check the other source even when not reading from it, so a
+        # clean bill of health cannot be an artefact of looking in the
+        # stale place.
+        unseen = []
+        if not getattr(args, 'from_db', False):
+            known = {e['filename'] for e in entries}
+            unseen = sorted(db_migration_filenames(db_path) - known)
+            if unseen:
+                print(f"\n  ⚠ {len(unseen)} migration(s) exist in the database "
+                      f"but not in the installed package:")
+                for name in unseen:
+                    print(f"      {name}")
+                print("    These are NOT counted above. Apply them with "
+                      "'templedb admin db migrate --from-db', or rebuild to "
+                      "refresh the package.")
+
         if pending > 0:
             print(f"\nRun 'templedb admin db migrate' to apply {pending} pending migration(s)")
 
+        # Deliberately still 0: `status` is informational and callers chain
+        # on it. The drift is surfaced loudly above rather than by changing
+        # this command's exit contract.
         return 0
 
     def stamp(self, args) -> int:

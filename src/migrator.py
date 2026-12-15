@@ -73,6 +73,41 @@ BASE_FILES = [
 _NUMBERED_MIGRATION_RE = re.compile(r'^(\d+)_.+\.sql$')
 
 
+def db_migration_filenames(db_path: str) -> set:
+    """Filenames of the templedb project's `migrations/*.sql` in the DB.
+
+    The name-only half of extract_migrations_from_db, for callers that need
+    to know *which* migrations the database holds without paying to write
+    them out. `admin db status` uses it to cross-check the installed
+    package: the two sources disagree whenever a migration has landed via
+    `file set` but the package has not been rebuilt, and status reporting
+    only the installed set is how it came to print "0 pending" with three
+    migrations genuinely unapplied.
+    """
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return set()
+    try:
+        rows = con.execute("""
+            SELECT pf.file_path
+              FROM project_files pf
+              JOIN projects p ON p.id = pf.project_id
+             WHERE p.slug = 'templedb'
+               AND pf.status = 'active'
+               AND pf.file_path LIKE 'migrations/%.sql'
+               AND pf.file_path NOT LIKE 'migrations/%/%'
+        """).fetchall()
+    except sqlite3.Error:
+        # A database without the project tables (a fresh bootstrap) simply
+        # has nothing to cross-check against.
+        return set()
+    finally:
+        con.close()
+    return {Path(r[0]).name for r in rows}
+
+
 def extract_migrations_from_db(db_path: str, dest: Path) -> Path:
     """Write the templedb project's `migrations/*.sql` from the DB into dest.
 

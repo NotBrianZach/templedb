@@ -351,6 +351,22 @@ def _schema_db() -> Generator[str, None, None]:
             except sqlite3.OperationalError:
                 conn.execute("INSERT OR IGNORE INTO file_types "
                              "(type_name, category) VALUES ('python', 'backend')")
+        # ...but non-empty is not sufficient. file_tracking_schema.sql seeds
+        # 32 web/SQL types and none of the scanner's own vocabulary
+        # ('python', 'markdown', 'text_file', ...), which arrives in the
+        # numbered seed migrations. Applying schema.sql alone therefore
+        # produces a database where ProjectImporter silently matches zero
+        # files -- the scan finds them, the lookup misses, and the import
+        # reports success. Seed the scanner vocabulary too so this DB has
+        # production's type set rather than a subset of it.
+        for seed in ("109_binary_asset_file_types.sql",
+                     "138_seed_scanner_file_types.sql"):
+            seed_path = root / "migrations" / seed
+            if seed_path.exists():
+                try:
+                    conn.executescript(seed_path.read_text())
+                except sqlite3.OperationalError:
+                    pass
         conn.commit()
     finally:
         conn.close()
