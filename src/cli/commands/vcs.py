@@ -145,6 +145,59 @@ class VCSCommands(Command):
             )
         return row['id']
 
+    def _resolve_session_for_repair(self, value: str) -> int:
+        """Resolve `--session <id|name>` for a repair command, ended included.
+
+        Deliberately NOT _resolve_session_strict. That one requires
+        `ended_at IS NULL`, which is right for `vcs status` and wrong for
+        session_reconcile: a stranded session is by definition one whose
+        shell is gone, and ending a session is the single most common way
+        its commits strand in the first place. Every session publish names
+        as stranded on woofs_projects -- 1773, 1165, 1077, 1070, 1069,
+        1068, 1065, 1057 -- is `ended`, so reconcile answered
+        "references no live session" for all ten of the sessions its own
+        error message told the caller to pass. 33 commits had no reachable
+        repair.
+
+        Safe because reconcile does not adopt the session: it re-bases a
+        vcs_session_heads row, and reconcile_session_head takes session_id
+        as data. Nothing here writes TEMPLEDB_SESSION_ID, so the liveness
+        invariant that staging and checkout-role resolution share (see
+        get_current_session, tightened 2026-10-07) is untouched.
+
+        A name is resolved only when it identifies ONE session. Agent
+        session names repeat across runs -- claude-code-agent-10277 names
+        five of the stranded sessions above -- and silently re-basing the
+        most recent of five would be a coin flip presented as a repair.
+        """
+        from error_handler import ResourceNotFoundError, ValidationError
+
+        if value.isdigit():
+            row = self.vcs_repo.query_one(
+                "SELECT id FROM vcs_sessions WHERE id = ?", (int(value),))
+            if not row:
+                raise ResourceNotFoundError(
+                    f"--session={value} references no session at all",
+                    solution="List them with 'templedb vcs session list'",
+                )
+            return row['id']
+
+        rows = self.vcs_repo.query_all(
+            "SELECT id, ended_at FROM vcs_sessions WHERE name = ? "
+            "ORDER BY started_at DESC", (value,))
+        if not rows:
+            raise ResourceNotFoundError(
+                f"--session={value} references no session at all",
+                solution="List them with 'templedb vcs session list'",
+            )
+        if len(rows) > 1:
+            ids = ", ".join(str(r['id']) for r in rows)
+            raise ValidationError(
+                f"--session={value} names {len(rows)} sessions ({ids}); "
+                f"pass the id you mean"
+            )
+        return rows[0]['id']
+
     def _working_state_staleness(self, project: dict) -> Optional[str]:
         """Why `vcs working_state` needs rescanning, or None if it does not.
 
@@ -3276,10 +3329,10 @@ class VCSCommands(Command):
             print(f"No default branch for {args.project}", file=sys.stderr)
             return 1
 
-        # Strict, like `vcs status`: reconciling is a repair on a session
-        # that already exists and is stuck, so a name that resolves to
-        # nothing must error rather than open a fresh session and report
-        # "nothing to reconcile" about it.
+        # Never creates: reconciling is a repair on a session that already
+        # exists and is stuck, so a value that resolves to nothing must
+        # error rather than open a fresh session and report "nothing to
+        # reconcile" about it.
         #
         # The flag is the point of the command, not a convenience. The
         # stranded session is by definition one you are NOT in — it lost
@@ -3288,14 +3341,35 @@ class VCSCommands(Command):
         # only get_current_session() made the repair reachable just from
         # inside the broken session, which is the one place you cannot
         # stand.
-        self._apply_session_override(args, allow_create=False)
-        session_id = self.service.get_current_session()['id']
+        #
+        # And it must accept an ENDED session, which is why this does not
+        # go through _apply_session_override: that path adopts the session
+        # as the process's own, and adoption requires liveness. Ending a
+        # session is how commits strand, so requiring liveness here
+        # rejected every session publish was naming — see
+        # _resolve_session_for_repair. The id is data to
+        # reconcile_session_head, not an identity to assume.
+        requested = getattr(args, 'session', None)
+        if requested:
+            session_id = self._resolve_session_for_repair(requested)
+        else:
+            self._apply_session_override(args, allow_create=False)
+            session_id = self.service.get_current_session()['id']
         r = self.service.reconcile_session_head(
             branch_id=branch['id'], session_id=session_id,
             dry_run=getattr(args, 'dry_run', False))
 
         if r['action'] == 'no-op':
             print(f"Nothing to reconcile: {r.get('reason')}")
+            # "Already based on the shared HEAD" still leaves the commits
+            # stranded if nothing ever fast-forwards the session, which for an
+            # ended session nothing will. So --publish must act here too --
+            # returning early made a second `--publish` run on an
+            # already-re-based session silently do nothing, which is exactly
+            # the state the first run leaves behind.
+            if (getattr(args, 'publish', False)
+                    and r.get('reason', '').startswith('already based')):
+                return self._publish_session_head(project, branch, session_id)
             return 0
         if not r['ok']:
             print(f"Could not reconcile: {r.get('reason')}", file=sys.stderr)
@@ -3316,8 +3390,38 @@ class VCSCommands(Command):
             print(f"  (kept head at the shared HEAD: this session's tip "
                   f"is older, so advancing to it would drop commit "
                   f"{r['shared_head']})")
-        if r['action'] != 'dry-run':
-            print(f"\nNow run: templedb publish run {args.project}")
+        if r['action'] == 'dry-run':
+            return 0
+
+        # Re-basing alone does not un-strand anything. It sets base to the
+        # shared HEAD so a fast-forward becomes possible; what actually takes
+        # the commits off publish's stranded list is publish_session_head,
+        # which clears vcs_commits.session_id. `publish run` only ever does
+        # that for the CALLING session, so for an ended session -- the only
+        # kind that strands -- telling the caller to "now run publish" was
+        # advice that could not work: it re-based seven sessions on
+        # woofs_projects and the stranded count stayed at 33.
+        if not getattr(args, 'publish', False):
+            print(f"\nRe-based only. Add --publish to fast-forward it onto "
+                  f"the branch; `publish run` will not, because it acts on "
+                  f"the calling session.")
+            return 0
+
+        return self._publish_session_head(project, branch, session_id)
+
+    def _publish_session_head(self, project: dict, branch: dict,
+                              session_id: int) -> int:
+        """Fast-forward one session's head onto its branch, by id."""
+        p = self.service.publish_session_head(
+            project_id=project['id'], branch_id=branch['id'],
+            session_id=session_id)
+        if not p['ok']:
+            print(f"Could not publish session head: {p.get('reason')}",
+                  file=sys.stderr)
+            return 1
+        print(f"Published session #{session_id}: {p['action']}, "
+              f"{p['commits_published']} commit(s) now on "
+              f"{branch['branch_name']}")
         return 0
 
     def session_show(self, args) -> int:
@@ -3546,6 +3650,11 @@ def register(cli):
     ss_rec.add_argument('--session', metavar='ID|NAME', help=session_help)
     ss_rec.add_argument('--dry-run', action='store_true',
                         help='Show what would change without writing')
+    ss_rec.add_argument('--publish', action='store_true',
+                        help='After re-basing, fast-forward this session\'s '
+                             'head onto the shared branch, which is what '
+                             'actually clears its commits off the stranded '
+                             'list (re-basing alone only makes it possible)')
     cli.commands['vcs.session.reconcile'] = cmd.session_reconcile
 
     ss_prune = session_sub.add_parser('prune', help='Delete old ended sessions with no lingering staged rows')

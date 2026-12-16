@@ -257,10 +257,15 @@ class PublishCommands(Command):
                 total = sum(r["n"] for r in stranded)
                 print(f"  ⚠ Not published: {total} commit(s) stranded in "
                       f"{len(stranded)} ended session(s)")
+                # The id, not just the name. The recovery command below takes
+                # an id, and agent session names repeat across runs -- five of
+                # the sessions stranded on woofs_projects are all called
+                # claude-code-agent-10277 -- so printing the name alone left
+                # the caller unable to tell which one the line meant.
                 for r in stranded[:5]:
-                    label = r["name"] or f"session #{r['session_id']}"
-                    print(f"      {r['n']:>3}  {label} (ended "
-                          f"{str(r['ended_at'])[:10]})")
+                    label = r["name"] or "(unnamed)"
+                    print(f"      {r['n']:>3}  #{r['session_id']:<6} {label} "
+                          f"(ended {str(r['ended_at'])[:10]})")
                 if len(stranded) > 5:
                     print(f"      ... and {len(stranded) - 5} more session(s)")
                 print(f"    Recover with: templedb vcs session reconcile "
