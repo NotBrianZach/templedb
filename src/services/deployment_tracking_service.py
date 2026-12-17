@@ -2,6 +2,7 @@
 """
 Deployment Tracking Service - Records deployment history and health checks
 """
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
@@ -15,11 +16,84 @@ try:
 except ImportError:
     HAS_REQUESTS = False
 
+# urllib3 >= 2 raises NameResolutionError; older versions surface the bare
+# socket.gaierror. Both are matched by type below rather than by message --
+# see the note in deploy_ops.classify_verify_result about not parsing error
+# text that urllib3 is free to reword.
+try:
+    from urllib3.exceptions import NameResolutionError as _NameResolutionError
+except Exception:  # urllib3 absent, or too old to have the class
+    _NameResolutionError = ()
+
 from services.base import BaseService
 from logger import get_logger
 import db_utils
 
 logger = get_logger(__name__)
+
+# How many times to re-probe when DNS is the thing that failed, and how long
+# to wait between tries.
+#
+# This exists because templedb-deploy-verify-bza failed 21 of 54 runs between
+# 2026-12-14 and 2026-12-16 on "Failed to resolve 'aireadalong.com' ([Errno
+# -2] Name or service not known)" while the same check run by hand answered
+# 200 in 171ms. The unit is Wants/After=network-online.target, which is
+# evidently satisfied before DNS is usable, and a one-shot timer that fires
+# into that window reports the site as unreachable.
+#
+# Deliberately narrow: ONLY resolution failures retry. A timeout, a refused
+# connection or a 503 is a real answer about the deployment and retrying it
+# would both mask the fault and multiply the check's worst-case duration.
+# Three tries 2s apart adds at most 4s to a failing run.
+DNS_RETRY_ATTEMPTS = 3
+DNS_RETRY_BACKOFF_SECONDS = 2.0
+
+
+def _is_name_resolution_error(exc: BaseException) -> bool:
+    """True when this exception, or anything it wraps, is a DNS failure.
+
+    requests wraps urllib3 which wraps socket, so the interesting type is
+    usually two or three links down __cause__/__context__. urllib3 also
+    stashes the original in args, which is why those are walked too.
+    """
+    seen = set()
+    stack = [exc]
+    while stack:
+        e = stack.pop()
+        if e is None or id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, socket.gaierror):
+            return True
+        if _NameResolutionError and isinstance(e, _NameResolutionError):
+            return True
+        stack.extend([e.__cause__, e.__context__])
+        stack.extend(a for a in getattr(e, 'args', ()) if isinstance(a, BaseException))
+    return False
+
+
+def _get_with_dns_retry(url: str, timeout: int):
+    """requests.get, retried only when DNS was what failed.
+
+    Re-raises the last exception when every attempt fails, so callers keep
+    seeing the real error and classify_verify_result still sees status_code
+    None for a genuinely unreachable host.
+    """
+    last = None
+    for attempt in range(DNS_RETRY_ATTEMPTS):
+        try:
+            return requests.get(url, timeout=timeout)
+        except Exception as e:
+            last = e
+            if not _is_name_resolution_error(e):
+                raise
+            if attempt < DNS_RETRY_ATTEMPTS - 1:
+                logger.warning(
+                    "DNS failed for %s (attempt %d/%d), retrying in %.0fs: %s",
+                    url, attempt + 1, DNS_RETRY_ATTEMPTS,
+                    DNS_RETRY_BACKOFF_SECONDS, e)
+                time.sleep(DNS_RETRY_BACKOFF_SECONDS)
+    raise last
 
 
 @dataclass
@@ -234,7 +308,7 @@ class DeploymentTrackingService(BaseService):
 
         start_time = time.time()
         try:
-            response = requests.get(url, timeout=timeout)
+            response = _get_with_dns_retry(url, timeout)
             elapsed_ms = int((time.time() - start_time) * 1000)
 
             live = None
@@ -323,7 +397,7 @@ class DeploymentTrackingService(BaseService):
         start_time = time.time()
 
         try:
-            response = requests.get(url, timeout=timeout)
+            response = _get_with_dns_retry(url, timeout)
             elapsed_ms = int((time.time() - start_time) * 1000)
 
             status = 'pass' if response.status_code == expected_status else 'fail'
