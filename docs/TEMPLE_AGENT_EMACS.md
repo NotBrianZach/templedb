@@ -463,7 +463,7 @@ applies to *your* config.
 | open the session | `RET` | `RET` |
 | reply without leaving the roster | `c` | `c` |
 | answer a live question inline | `a` | `a` |
-| dispatch a new agent (`C-u` = no isolation) | dispatch a new agent (`C-u` = explicitly no isolation) | `d` | `d` |
+| dispatch a new agent (`C-u` = explicitly no isolation) | `d` | `d` |
 | next session needing human attention | `!` | `!` |
 | resume | `r` | `r` |
 | next · previous row | `n` / `p` | `C-n` / `C-p` (or `p`) |
