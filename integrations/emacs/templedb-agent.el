@@ -1382,6 +1382,8 @@ Must be called from the command loop, never from a process filter."
     (insert "| =SPC a T A o=    | Open session by id                        |\n")
     (insert "| =SPC a T A l=    | List sessions (RET/k/K/g inside)          |\n")
     (insert "| =SPC a T A ?=    | Ask agent about symbol at point           |\n")
+    (insert "| =M-x …-promote-region= | Turn selected Emacs text into durable |\n")
+    (insert "|                  | agent work (gptel/Org/source all work)     |\n")
     (insert "| =SPC a T A L=    | Show agent work log (g/P/L/RET/? inside)  |\n")
     (insert "| =M-x …-openrouter= | New session on a non-Claude model (no    |\n")
     (insert "|                  | tools — converses, cannot act)            |\n\n")
@@ -2972,6 +2974,7 @@ Order matches `FLEET_BUCKET_ORDER' in `src/agent/store.py'.")
     (define-key map (kbd "TAB") #'templedb-agent-roster-toggle-bucket)
     (define-key map (kbd "g")   #'templedb-agent-roster-refresh)
     (define-key map (kbd "G")   #'templedb-agent-roster-toggle-auto-refresh)
+    (define-key map (kbd "!")   #'templedb-agent-roster-next-attention)
     (define-key map (kbd "C")   #'templedb-agent-roster-chat)
     (define-key map (kbd "?")   #'templedb-agent-roster-guide)
     map)
@@ -3017,6 +3020,7 @@ emacs-state user gets, and it is what the mode's docstring shows.")
                ("TAB"  templedb-agent-roster-toggle-bucket)
                ("g r"  templedb-agent-roster-refresh)       ; was g
                ("g A"  templedb-agent-roster-toggle-auto-refresh) ; was G
+               ("!"    templedb-agent-roster-next-attention)
                ("C"    templedb-agent-roster-chat)
                ("g ?"  templedb-agent-roster-guide)         ; ? is evil search
                ("q"    quit-window)))
@@ -3102,6 +3106,23 @@ and `with-temp-buffer' below would not see it."
   "Return \"LETTER:N\" when N is a positive count, else nil."
   (and (numberp n) (> n 0) (format "%s:%d" letter n)))
 
+(defun templedb-agent--roster-count (counts bucket)
+  "Return BUCKET's numeric count from JSON alist COUNTS."
+  (let ((value (alist-get (intern bucket) counts)))
+    (if (numberp value) value 0)))
+
+(defun templedb-agent--roster-summary-line (counts)
+  "Return a compact fleet summary from COUNTS."
+  (format "input %d · working %d · attention %d · done %d · idle %d · auto %s"
+          (templedb-agent--roster-count counts "needs_input")
+          (templedb-agent--roster-count counts "working")
+          (templedb-agent--roster-count counts "attention")
+          (templedb-agent--roster-count counts "done")
+          (templedb-agent--roster-count counts "idle")
+          (if templedb-agent--roster-timer
+              (format "%ss" templedb-agent-roster-refresh-interval)
+            "off")))
+
 (defun templedb-agent--roster-render (payload)
   "Render PAYLOAD into the current buffer, preserving point by session id."
   (let* ((inhibit-read-only t)
@@ -3118,51 +3139,37 @@ and `with-temp-buffer' below would not see it."
                      (if templedb-agent--roster-filter
                          (format "  [filter: %s]" templedb-agent--roster-filter) ""))
              'face 'bold))
-    ;; Read out of the live keymaps instead of spelled out, because the
-    ;; answer differs per config: under evil the roster answers to the
-    ;; aliases in `templedb-agent--roster-evil-setup', and a hardcoded
-    ;; line would keep advertising the keys motion state eats.  No
-    ;; \\<...> prefix on purpose — that would pin the lookup to the
-    ;; major-mode map and hide evil's higher-precedence auxiliary map.
+    ;; Keep the cockpit glanceable.  The full command reference lives behind
+    ;; `?'; the roster itself should spend its vertical space on agents.
+    (insert (propertize (concat (templedb-agent--roster-summary-line counts) "\n")
+                        'face 'shadow))
     (insert (propertize
              (substitute-command-keys
               (concat "\\[templedb-agent-roster-open] open  "
                       "\\[templedb-agent-roster-reply] reply  "
                       "\\[templedb-agent-roster-answer] answer  "
                       "\\[templedb-agent-roster-dispatch] dispatch  "
-                      "\\[templedb-agent-roster-resume] resume  "
-                      "\\[templedb-agent-roster-kill] kill  "
-                      "\\[templedb-agent-roster-reap] reap procs  "
-                      "\\[templedb-agent-roster-expire-asks] expire asks\n"
-                      "\\[templedb-agent-roster-chat] chat about the fleet  "
-                      "\\[templedb-agent-roster-next]/\\[templedb-agent-roster-previous] next/prev  "
-                      "\\[templedb-agent-roster-filter-project] project  "
-                      "\\[templedb-agent-roster-filter] filter  "
-                      "\\[templedb-agent-roster-toggle-bucket] fold  "
-                      "\\[templedb-agent-roster-refresh] refresh  "
-                      (format "\\[templedb-agent-roster-toggle-auto-refresh] auto-refresh (%s)  "
-                              (if templedb-agent--roster-timer "on" "off"))
-                      "\\[templedb-agent-roster-guide] guide  "
-                      "\\[quit-window] quit\n\n"))
+                      "\\[templedb-agent-roster-next-attention] next action  "
+                      "\\[templedb-agent-roster-guide] help\n\n"))
              'face 'shadow))
-    (dolist (spec templedb-agent--roster-buckets)
-      (let* ((id (nth 0 spec))
-             (heading (nth 1 spec))
-             (face (nth 2 spec))
-             (group (cl-remove-if-not
-                     (lambda (r) (equal (alist-get 'bucket r) id)) rows))
-             (collapsed (member id templedb-agent--roster-collapsed)))
-        (when group
-          (insert (propertize (format "%s  (%d)%s\n" heading (length group)
-                                      (if collapsed "  …" ""))
-                              'face face
-                              'templedb-roster-bucket id))
-          (unless collapsed
-            (dolist (row group)
-              (insert (templedb-agent--roster-row-line row) "\n")))
-          (insert "\n"))))
-    (when (= (point) (point-min))
-      (insert "  No sessions match.\n"))
+    (if (null rows)
+        (insert "  No sessions match the current filters.\n")
+      (dolist (spec templedb-agent--roster-buckets)
+        (let* ((id (nth 0 spec))
+               (heading (nth 1 spec))
+               (face (nth 2 spec))
+               (group (cl-remove-if-not
+                       (lambda (r) (equal (alist-get 'bucket r) id)) rows))
+               (collapsed (member id templedb-agent--roster-collapsed)))
+          (when group
+            (insert (propertize (format "%s  (%d)%s\n" heading (length group)
+                                        (if collapsed "  …" ""))
+                                'face face
+                                'templedb-roster-bucket id))
+            (unless collapsed
+              (dolist (row group)
+                (insert (templedb-agent--roster-row-line row) "\n")))
+            (insert "\n")))))
     (goto-char (point-min))
     ;; Restore point to the same session rather than the same line number:
     ;; rows move between buckets constantly, which is the whole point.
@@ -3204,6 +3211,25 @@ and `with-temp-buffer' below would not see it."
       (forward-line -1))
     (unless (templedb-agent--roster-session-at-point)
       (goto-char start))))
+
+(defun templedb-agent-roster-next-attention ()
+  "Jump to the highest-priority session that needs a human.
+Priority is NEEDS INPUT, NEEDS ATTENTION, then DONE · your turn.
+WORKING and IDLE are deliberately skipped."
+  (interactive)
+  (let ((priority '("needs_input" "attention" "done"))
+        found)
+    (dolist (bucket priority)
+      (unless found
+        (goto-char (point-min))
+        (while (and (not found) (not (eobp)))
+          (let ((row (templedb-agent--roster-row-at-point)))
+            (when (and row (equal (alist-get 'bucket row) bucket))
+              (setq found (point))))
+          (unless found (forward-line 1)))))
+    (if found
+        (progn (goto-char found) (beginning-of-line))
+      (user-error "No session currently needs your attention"))))
 
 ;;; Refresh and the timer
 
@@ -3471,8 +3497,9 @@ project, which is fine for one agent and a collision for two."
   "Open a vcs session and edit workspace for an agent on PROJECT.
 
 Returns a cons of (SESSION-ID . WORKSPACE-PATH), or nil if either step
-fails — dispatch then proceeds unisolated rather than refusing to start,
-since a shared tree is only a hazard with a second concurrent agent.
+fails.  Callers that requested isolation must fail closed rather than
+silently sharing an edit tree: the dangerous case is precisely when a
+second agent appears after an earlier unisolated dispatch.
 
 Order matters and is not interchangeable: the session must exist and be
 exported *before* `templedb edit', or the workspace is created with
@@ -3506,14 +3533,15 @@ exported *before* `templedb edit', or the workspace is created with
           nil)))))
 
 (defun templedb-agent-roster-dispatch (project text &optional no-isolation)
-  "Start a new session on PROJECT and send TEXT to it.
+  "Start a fresh session on PROJECT and send TEXT to it.
 The roster equivalent of dispatching work: pick a target, state the
 task, and let it land in WORKING without typing in a buffer.
 
 Unless NO-ISOLATION (interactively, a prefix argument) the agent gets
 its own vcs session and edit workspace, and stands in that workspace
-rather than the project's repo path. See
-`templedb-agent-dispatch-isolation'."
+rather than the project's repo path.  Isolation is fail-closed: if the
+workspace cannot be provisioned, dispatch aborts instead of silently
+sharing another agent's tree. See `templedb-agent-dispatch-isolation'."
   (interactive
    (list (completing-read "Dispatch on project: "
                           (templedb-agent--project-slugs) nil nil)
@@ -3521,11 +3549,20 @@ rather than the project's repo path. See
          current-prefix-arg))
   (when (string-empty-p (string-trim text))
     (user-error "Nothing to dispatch"))
-  (let ((isolation (and templedb-agent-dispatch-isolation
-                        (not no-isolation)
-                        (progn (message "Provisioning session for %s…" project)
-                               (templedb-agent--provision-isolation project)))))
-    (templedb-agent-new project)
+  (let* ((want-isolation (and templedb-agent-dispatch-isolation
+                              (not no-isolation)))
+         (isolation (and want-isolation
+                         (progn
+                           (message "Provisioning session for %s…" project)
+                           (templedb-agent--provision-isolation project)))))
+    (when (and want-isolation (null isolation))
+      (user-error
+       "Could not provision an isolated workspace for %s; dispatch aborted (use C-u d to explicitly share)"
+       project))
+    ;; Dispatch must always mean NEW work.  Passing the provider explicitly
+    ;; bypasses `templedb-agent-new''s resume offer, which otherwise can
+    ;; inject a fleet task into an unrelated recent conversation.
+    (templedb-agent-new project templedb-agent-default-provider nil)
     (when isolation
       (setq templedb-agent--vcs-session-id (car isolation)
             templedb-agent--workspace (cdr isolation))
@@ -3537,7 +3574,7 @@ rather than the project's repo path. See
         (message "Dispatching on %s — session #%d in %s"
                  project (car isolation)
                  (abbreviate-file-name (cdr isolation)))
-      (message "Dispatching on %s (no isolation)" project))))
+      (message "Dispatching on %s (explicitly unisolated)" project))))
 
 (defun templedb-agent--roster-dispatch-when-ready (buf text attempts)
   "Wait for BUF's new session to exist, then send TEXT.
@@ -3561,6 +3598,55 @@ window where the buffer exists but has no session id yet."
     (run-at-time 0.25 nil #'templedb-agent--roster-dispatch-when-ready
                  buf text (1+ attempts)))))
 
+(defun templedb-agent--handoff-text (task source mode selection)
+  "Build a durable-agent prompt from TASK and an Emacs SELECTION."
+  (format "%s\n\nEmacs handoff\nsource: %s\nmode: %s\n\n--- selected context ---\n%s\n--- end selected context ---"
+          task source mode selection))
+
+;;;###autoload
+(defun templedb-agent-promote-region (project task &optional no-isolation)
+  "Promote the active region into a durable Temple Agent task on PROJECT.
+This is intentionally generic: it works from source, Org, compilation,
+or a gptel chat buffer without taking a dependency on any of them.
+
+TASK says what the new agent should do.  The selected text becomes
+explicit handoff context.  With a prefix argument, dispatch without an
+isolated workspace."
+  (interactive
+   (progn
+     (unless (use-region-p)
+       (user-error "Select a region to promote first"))
+     (list (completing-read "Project: "
+                            (templedb-agent--project-slugs) nil nil)
+           (read-string "Task for durable agent: ")
+           current-prefix-arg)))
+  (unless (use-region-p)
+    (user-error "Select a region to promote first"))
+  (let* ((source (or buffer-file-name (buffer-name)))
+         (mode-name (symbol-name major-mode))
+         (selection (buffer-substring-no-properties
+                     (region-beginning) (region-end)))
+         (prompt (templedb-agent--handoff-text
+                  task source mode-name selection)))
+    (templedb-agent-roster-dispatch project prompt no-isolation)))
+
+(defun templedb-agent--roster-resume-when-ready (buf id attempts)
+  "Resume session ID once BUF has actually opened it.
+Poll for readiness instead of sleeping a fixed amount: provider startup
+and DB recovery can both take longer than an arbitrary timer."
+  (cond
+   ((> attempts 40)
+    (message "Session #%s did not become ready to resume" id))
+   ((and (buffer-live-p buf)
+         (with-current-buffer buf
+           (and templedb-agent--process
+                (process-live-p templedb-agent--process)
+                (equal templedb-agent--session-id id))))
+    (with-current-buffer buf (templedb-agent-resume)))
+   (t
+    (run-at-time 0.25 nil #'templedb-agent--roster-resume-when-ready
+                 buf id (1+ attempts)))))
+
 (defun templedb-agent-roster-resume ()
   "Resume the interrupted session on the current line."
   (interactive)
@@ -3569,11 +3655,7 @@ window where the buffer exists but has no session id yet."
     (if existing
         (with-current-buffer existing (templedb-agent-resume))
       (templedb-agent-open id)
-      (run-at-time 1.5 nil
-                   (lambda (buf)
-                     (when (buffer-live-p buf)
-                       (with-current-buffer buf (templedb-agent-resume))))
-                   (current-buffer)))))
+      (templedb-agent--roster-resume-when-ready (current-buffer) id 0))))
 
 (defun templedb-agent-roster-kill ()
   "Kill the session on the current line.
@@ -3690,7 +3772,8 @@ evil user and the plain bindings to everyone else."
      (templedb-agent-roster-reply       . "send one line to it without leaving the roster (queued as guidance if it is working)")
      (templedb-agent-roster-answer      . "answer a live question inline")
      (templedb-agent-roster-chat        . "chat with the fleet overseer about everything that is running")
-     (templedb-agent-roster-dispatch    . "start a new agent on a task (C-u first = no isolated workspace)")
+     (templedb-agent-roster-dispatch    . "start a fresh agent on a task (C-u first = explicitly no isolated workspace)")
+     (templedb-agent-roster-next-attention . "jump to the next session that needs a human")
      (templedb-agent-roster-resume      . "resume an interrupted run")
      (templedb-agent-roster-kill        . "kill this session's run")
      (templedb-agent-roster-reap        . "reap orphaned `ai agent serve' processes")
