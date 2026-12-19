@@ -845,4 +845,84 @@ unclaimed so the next redelivery can still prompt."
     (should (null (gethash "idZ" templedb-agent--asks-seen)))))
 
 (provide 'test-templedb-agent)
+
+;;;; Roster control-plane hardening ---------------------------------------
+
+(ert-deftest templedb-agent-test/roster-next-attention-prioritizes-human-blockers ()
+  "The cockpit should jump to NEEDS INPUT before attention or done."
+  (with-temp-buffer
+    (templedb-agent-roster-mode)
+    (let ((payload
+           '((counts . ((needs_input . 1) (working . 1) (attention . 1)
+                        (done . 1) (idle . 0)))
+             (rows .
+                   [((id . 1) (project_slug . "p") (bucket . "working")
+                      (title . "work") (reason . "running"))
+                    ((id . 2) (project_slug . "p") (bucket . "done")
+                      (title . "done") (reason . "your turn"))
+                    ((id . 3) (project_slug . "p") (bucket . "attention")
+                      (title . "failed") (reason . "failed"))
+                    ((id . 4) (project_slug . "p") (bucket . "needs_input")
+                      (title . "question") (reason . "waiting on you"))]))))
+      (templedb-agent--roster-render payload)
+      (goto-char (point-min))
+      (templedb-agent-roster-next-attention)
+      (should (= 4 (templedb-agent--roster-session-at-point))))))
+
+(ert-deftest templedb-agent-test/roster-empty-state-is-visible ()
+  "A filtered-to-empty cockpit must not render as a mysteriously blank buffer."
+  (with-temp-buffer
+    (templedb-agent-roster-mode)
+    (templedb-agent--roster-render
+     '((counts . ((needs_input . 0) (working . 0) (attention . 0)
+                  (done . 0) (idle . 0)))
+       (rows . [])))
+    (should (string-match-p "No sessions match"
+                            (buffer-substring-no-properties
+                             (point-min) (point-max))))))
+
+(ert-deftest templedb-agent-test/dispatch-fails-closed-when-isolation-fails ()
+  "Requested isolation must never silently fall back to a shared tree."
+  (with-temp-buffer
+    (templedb-agent-roster-mode)
+    (let ((templedb-agent-dispatch-isolation t)
+          (started nil))
+      (cl-letf (((symbol-function 'templedb-agent--provision-isolation)
+                 (lambda (_project) nil))
+                ((symbol-function 'templedb-agent-new)
+                 (lambda (&rest _) (setq started t))))
+        (should-error
+         (templedb-agent-roster-dispatch "templedb" "do the thing" nil)
+         :type 'user-error)
+        (should-not started)))))
+
+(ert-deftest templedb-agent-test/dispatch-bypasses-resume-offer ()
+  "Fleet dispatch is always a fresh session, never a resumed conversation."
+  (with-temp-buffer
+    (templedb-agent-roster-mode)
+    (let ((templedb-agent-dispatch-isolation nil)
+          called)
+      (cl-letf (((symbol-function 'templedb-agent-new)
+                 (lambda (&rest args) (setq called args)))
+                ((symbol-function 'templedb-agent--roster-dispatch-when-ready)
+                 (lambda (&rest _) nil))
+                ((symbol-function 'templedb-agent-roster-refresh)
+                 (lambda () nil)))
+        (templedb-agent-roster-dispatch "templedb" "fresh work" nil)
+        (should (equal called
+                       (list "templedb" templedb-agent-default-provider nil)))))))
+
+(ert-deftest templedb-agent-test/handoff-text-keeps-source-and-selection ()
+  "Promoting arbitrary Emacs text should preserve where it came from."
+  (let ((out (templedb-agent--handoff-text
+              "Investigate this"
+              "/tmp/demo.el"
+              "emacs-lisp-mode"
+              "(message \"hello\")")))
+    (should (string-match-p "Investigate this" out))
+    (should (string-match-p "source: /tmp/demo\\.el" out))
+    (should (string-match-p "mode: emacs-lisp-mode" out))
+    (should (string-match-p "(message \"hello\")" out))))
+
+
 ;;; test-templedb-agent.el ends here
