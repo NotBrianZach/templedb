@@ -2,9 +2,9 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [master, main]
   pull_request:
-    branches: [main]
+    branches: [master, main]
 
 jobs:
   syntax-check:
@@ -57,6 +57,24 @@ jobs:
             --ignore=tests/test_smoke.py \
             --ignore=tests/integration/ \
             --tb=short -q || true
+
+  emacs-tests:
+    name: Emacs Agent ERT
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Emacs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y emacs-nox
+
+      - name: Run Temple Agent ERT tests
+        run: |
+          emacs --batch -Q -L integrations/emacs \
+            -l integrations/emacs/templedb-agent.el \
+            -l integrations/emacs/test-templedb-agent.el \
+            -f ert-run-tests-batch-and-exit
 
   smoke-test:
     name: Smoke Test (CLI + DB)

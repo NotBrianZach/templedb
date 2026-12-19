@@ -62,15 +62,22 @@ def _close_thread_db():
 class ProtocolServer:
     """JSON-lines protocol server over stdio."""
 
-    def __init__(self, input_stream=None, output_stream=None):
-        self.service = AgentService()
+    def __init__(self, input_stream=None, output_stream=None,
+                 service=None, recover_on_start=True):
+        # stdio mode owns a private service.  Broker connections inject one
+        # shared service so provider processes and active-run state survive
+        # client disconnects.
+        self.service = service or AgentService()
+        self.recover_on_start = recover_on_start
         self.input = input_stream or sys.stdin
         self.output = output_stream or sys.stdout
         self._output_lock = threading.Lock()
         self._running = False
 
-        # Register event callback for streaming
-        self.service.add_event_callback(self._on_event)
+        # Keep the exact bound-method object so a broker connection can
+        # unsubscribe cleanly when its socket closes.
+        self._event_callback = self._on_event
+        self.service.add_event_callback(self._event_callback)
 
     def _write(self, obj):
         """Write a JSON line to output (thread-safe)."""
@@ -97,17 +104,21 @@ class ProtocolServer:
 
     def run(self):
         """Main loop: read JSON lines, dispatch, respond."""
-        # Recover interrupted sessions on startup
-        recovered = self.service.recover()
-        if recovered:
-            self._write({
-                "method": "event",
-                "params": {
-                    "type": "service.recovered",
-                    "summary": f"Recovered {len(recovered)} interrupted sessions",
-                    "data": {"session_ids": recovered},
-                },
-            })
+        # A stdio server owns its service and therefore recovery.  Broker
+        # connections share a service whose broker recovered once at process
+        # startup; recovering on every client attach would incorrectly mark a
+        # live run interrupted.
+        if self.recover_on_start:
+            recovered = self.service.recover()
+            if recovered:
+                self._write({
+                    "method": "event",
+                    "params": {
+                        "type": "service.recovered",
+                        "summary": f"Recovered {len(recovered)} interrupted sessions",
+                        "data": {"session_ids": recovered},
+                    },
+                })
 
         self._running = True
         logger.info("Protocol server started")
@@ -163,6 +174,7 @@ class ProtocolServer:
                 self._release_db()
 
         self._running = False
+        self.service.remove_event_callback(self._event_callback)
         logger.info("Protocol server stopped")
 
     def _read_input(self, lines):

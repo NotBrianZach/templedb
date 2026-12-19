@@ -113,6 +113,90 @@ class AgentCommands(Command):
             pass
         return 0
 
+    def broker_serve(self, args):
+        """Run the long-lived local agent broker on a Unix socket."""
+        from agent.broker import AgentBroker, default_socket_path
+
+        socket_path = getattr(args, 'socket', None) or default_socket_path()
+        broker = AgentBroker(socket_path)
+        try:
+            broker.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            broker.close()
+        return 0
+
+    def broker_status(self, args):
+        """Report whether the local agent broker is accepting clients."""
+        from agent.broker import broker_is_live, default_socket_path, default_pid_path
+
+        socket_path = Path(getattr(args, 'socket', None) or default_socket_path())
+        live = broker_is_live(socket_path)
+        pid_path = default_pid_path(socket_path)
+        pid = None
+        if pid_path.exists():
+            try:
+                pid = int(pid_path.read_text().strip())
+            except (OSError, ValueError):
+                pass
+        payload = {
+            "live": live,
+            "socket": str(socket_path),
+            "pid": pid,
+        }
+        if getattr(args, 'json', False):
+            print(json.dumps(payload))
+        else:
+            state = "running" if live else "stopped"
+            suffix = f" pid={pid}" if pid else ""
+            print(f"agent broker: {state}{suffix}")
+            print(f"socket: {socket_path}")
+        return 0 if live else 1
+
+    def broker_stop(self, args):
+        """Stop the local broker identified by its adjacent pid file."""
+        import os
+        import signal
+        import time
+        from agent.broker import broker_is_live, default_socket_path, default_pid_path
+
+        socket_path = Path(getattr(args, 'socket', None) or default_socket_path())
+        pid_path = default_pid_path(socket_path)
+        if not broker_is_live(socket_path):
+            socket_path.unlink(missing_ok=True)
+            pid_path.unlink(missing_ok=True)
+            print("agent broker is not running")
+            return 0
+
+        try:
+            pid = int(pid_path.read_text().strip())
+        except (OSError, ValueError):
+            print(f"error: live broker has no usable pid file at {pid_path}",
+                  file=sys.stderr)
+            return 1
+
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and broker_is_live(socket_path):
+            time.sleep(0.05)
+
+        if broker_is_live(socket_path):
+            print(f"error: broker pid {pid} did not stop", file=sys.stderr)
+            return 1
+
+        socket_path.unlink(missing_ok=True)
+        pid_path.unlink(missing_ok=True)
+        print(f"stopped agent broker pid {pid}")
+        return 0
+
     def providers(self, args):
         """List registered agent providers and whether they have tools.
 
@@ -1920,6 +2004,27 @@ def register_agent_commands(subparsers, cli):
     serve_parser.add_argument('--stdio', action='store_true', default=True,
                               help='Use stdio transport (default)')
     cli.commands['ai.agent.serve'] = cmd.serve
+
+    # broker — long-lived shared service, same JSON-lines protocol over UDS
+    broker_parser = agent_sub.add_parser(
+        'broker', help='Long-lived local agent broker (Unix socket)')
+    broker_sub = broker_parser.add_subparsers(
+        dest='broker_subcommand', required=True)
+
+    broker_serve_p = broker_sub.add_parser(
+        'serve', help='Run the broker in the foreground')
+    broker_serve_p.add_argument('--socket', help='Unix socket path')
+    cli.commands['ai.agent.broker.serve'] = cmd.broker_serve
+
+    broker_status_p = broker_sub.add_parser(
+        'status', help='Check whether the broker is accepting clients')
+    broker_status_p.add_argument('--socket', help='Unix socket path')
+    cli.commands['ai.agent.broker.status'] = cmd.broker_status
+
+    broker_stop_p = broker_sub.add_parser(
+        'stop', help='Stop the broker using its pid file')
+    broker_stop_p.add_argument('--socket', help='Unix socket path')
+    cli.commands['ai.agent.broker.stop'] = cmd.broker_stop
 
     # doctor
     doctor_parser = agent_sub.add_parser('doctor', help='Check provider health')

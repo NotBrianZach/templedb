@@ -1,0 +1,79 @@
+-- 163_baseline_unmaintained_columns_1218.sql
+--
+-- Three columns accepted as unmaintained, each with the write path
+-- that makes it that way. Same decision migration 148 made for the
+-- 2026-12-04 batch, and the same standard of reason: traced to the
+-- code that does or does not write it before a row was added here.
+--
+-- None of the three is dropped, and none of them is a write that fails
+-- to land -- the shape migration 148 deliberately left red in
+-- file_dependencies.usage_context, because baselining that would have
+-- retired the only thing that noticed. Two of these are the
+-- `claims.project_id` category instead: correct today, constant
+-- because the installation has exactly one of the thing they name. The
+-- third is a NULL that migration 159 gives a meaning to.
+--
+-- Those are the cases the baseline exists for, and accepting them
+-- costs nothing later, because the ratchet is self-clearing:
+-- baseline_rows_still_describe_reality re-measures every row in this
+-- table on each doctor run and reports an 'all_null' row that acquires
+-- a value, or a 'constant' row that acquires a second distinct value,
+-- as a stale row to drop (migrations 127, 129 and 157 are that check
+-- working). So a row here cannot hide the day its column starts
+-- carrying information; it only stops the column shouting until then.
+--
+-- ---------------------------------------------------------------
+-- command_invocations.actor / .host (2 of 3), 37,801 rows
+-- ---------------------------------------------------------------
+--
+-- Both are written on every row by src/cli/invocation_log.py:
+-- `_actor()` reads TEMPLEDB_AUTHOR, then TEMPLEDB_ACTOR, then USER,
+-- falling back to 'unknown'; host is socket.gethostname(). Neither is
+-- an omitted kwarg of the 148 kind -- the INSERT names them both and
+-- computes a value per call. They are constant because all 37,801
+-- invocations have been the same person on the same machine ('zach' on
+-- 'zMothership2'), which is a fact about the installation and not
+-- something the table can make vary on its own.
+--
+-- Recorded rather than dropped because the fleet is precisely the
+-- reason to keep them: the day the CLI logs an invocation from
+-- zMothership3, or a second actor runs it, these two columns carry the
+-- fact that tells those rows apart -- and the baseline row retires
+-- itself on that write. Migration 123 made the identical call for
+-- audit_log.actor, with the reason 'single-user install'.
+--
+-- The hazard being accepted, stated plainly so that a reader does not
+-- have to infer it from the absence of a complaint: `WHERE host = ...`
+-- or `GROUP BY actor` over this table filters nothing today while
+-- looking like it filters. The frecency ranking the table was built
+-- for (migration 154) must not read either column as a dimension while
+-- these rows stand.
+--
+-- ---------------------------------------------------------------
+-- claim_evidence.justification_id (1 of 3), 13,594 rows
+-- ---------------------------------------------------------------
+--
+-- all_null by design, and the design is written down. Migration 159
+-- added the column NULLABLE and says so in as many words: "NULL is not
+-- 'unassigned'; it is a named reading" -- those rows constitute the
+-- claim's *default* justification, which claim_calculus.label()
+-- synthesises from claims.warrant_kind rather than requiring a row for
+-- it. 159 declines the backfill on purpose, because materialising
+-- justification rows would assert that somebody chose that grouping
+-- and nobody did.
+--
+-- So this is not "API surface no caller reaches" either. The writer
+-- exists and is reachable from claims.py; it has simply never had a
+-- reason to run, and claim_justifications is still empty at 0 rows.
+-- The absence is load-bearing rather than incidental, which is why the
+-- shape is recorded: the first real justification row -- a writer that
+-- means something more specific than the default -- then resurfaces
+-- the column through baseline_rows_still_describe_reality instead of
+-- passing unremarked.
+
+INSERT OR IGNORE INTO unmaintained_columns_baseline
+    (table_name, column_name, shape, row_count_at_baseline, reason)
+VALUES
+ ('command_invocations','actor','constant',37801,'written on every row by invocation_log._actor() from TEMPLEDB_AUTHOR/TEMPLEDB_ACTOR/USER; constant because one person has ever run the CLI -- varies the day a second actor does'),
+ ('command_invocations','host','constant',37801,'written on every row from socket.gethostname(); constant because every invocation so far ran on zMothership2 -- varies the day the CLI logs from another fleet host'),
+ ('claim_evidence','justification_id','all_null',13594,'migration 159 defines NULL here as a named reading -- the claim''s synthesised ''default'' justification -- and declines the backfill on purpose; claim_justifications is still empty, so no writer has yet had a more specific justification to name');

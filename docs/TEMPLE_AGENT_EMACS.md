@@ -463,7 +463,8 @@ applies to *your* config.
 | open the session | `RET` | `RET` |
 | reply without leaving the roster | `c` | `c` |
 | answer a live question inline | `a` | `a` |
-| dispatch a new agent (`C-u` = no isolation) | `d` | `d` |
+| dispatch a new agent (`C-u` = explicitly no isolation) | `d` | `d` |
+| next session needing human attention | `!` | `!` |
 | resume | `r` | `r` |
 | next · previous row | `n` / `p` | `C-n` / `C-p` (or `p`) |
 | kill the agent | `k` | `x` |
@@ -580,6 +581,12 @@ its grandchildren, each with a fresh shell), and the workspace is passed as the
 context `cwd`, so the dispatched agent stands in its own tree. Toggle with
 `templedb-agent-dispatch-isolation`.
 
+Isolation now fails closed: if the workspace cannot be provisioned, dispatch
+aborts instead of silently sharing another agent's edit tree. `C-u d` is the
+explicit escape hatch for a deliberately shared run. Dispatch also always
+creates a fresh agent session; it never takes the normal new-session resume
+offer and injects fleet work into an older conversation.
+
 ---
 
 ## 8. Workflows
@@ -589,6 +596,14 @@ context `cwd`, so the dispatched agent stands in its own tree. Toggle with
 ask for the review. Findings accumulate in `Findings` as they're discovered
 rather than arriving as one wall of text. The modeline shows `[F:7]`. Each
 finding survives buffer refresh because it is DB-backed.
+
+### Promote arbitrary Emacs context into durable work
+
+Select a region in any buffer and run `M-x templedb-agent-promote-region`.
+Choose a project and state the task. The selected text is wrapped with its
+buffer/file source and major mode, then dispatched as a fresh durable agent
+session. This is intentionally package-agnostic: source buffers, Org,
+compilation output and gptel conversations all use the same bridge.
 
 ### "What is this?" from a code buffer
 Point at a symbol, `SPC a T A ?`. The symbol and surrounding context go to a

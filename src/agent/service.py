@@ -143,6 +143,19 @@ class AgentService:
         """
         self._event_callbacks.append(callback)
 
+    def remove_event_callback(self, callback):
+        """Unregister a previously-added event callback.
+
+        Long-lived broker services outlive individual clients.  Without an
+        explicit unsubscribe, every disconnected client leaves a bound method
+        behind and every future event tries to write to a dead socket.
+        """
+        try:
+            self._event_callbacks.remove(callback)
+            return True
+        except ValueError:
+            return False
+
     def _emit_event(self, session_id, run_id, event):
         """Send event to all registered callbacks."""
         for cb in self._event_callbacks:

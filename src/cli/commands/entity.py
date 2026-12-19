@@ -4736,7 +4736,18 @@ WantedBy=timers.target
         sessions that published, and guessing the rest would manufacture
         exactly the unearned provenance this check exists to catch.
         """
-        from db_utils import query_all
+        from db_utils import query_all, query_one
+        # The listing is capped, the count is not. Reporting only the
+        # capped rows made the check understate itself: it printed
+        # "20 issue(s)" against 109 real ones, which reads as a measured
+        # total rather than a page of one. A bounded sample is fine; a
+        # bounded sample presented as the whole is the same defect this
+        # check exists to catch.
+        total = (query_one(
+            """SELECT COUNT(*) AS n
+                 FROM vcs_session_heads sh
+                 JOIN vcs_commits bc ON bc.id = sh.base_commit_id
+                WHERE bc.session_id = sh.session_id""") or {}).get('n', 0)
         rows = query_all(
             """SELECT sh.id, sh.session_id, s.name AS sname,
                       p.slug, b.branch_name, sh.updated_at
@@ -4748,13 +4759,21 @@ WantedBy=timers.target
                 WHERE bc.session_id = sh.session_id
                 ORDER BY sh.updated_at DESC
                 LIMIT 20""")
-        return [
+        out = [
             f"vcs_session_heads #{r['id']} ({r['slug']}/{r['branch_name']}, "
             f"session #{r['session_id']} {r['sname'] or ''}): base_commit_id "
             f"names a commit this session made, so the fork point was never "
             f"recorded — publish will report a false divergence if the "
             f"session has more than one commit"
             for r in rows]
+        if total > len(rows):
+            out.append(
+                f"({total} rows violate this invariant; the {len(rows)} most "
+                f"recently updated are listed above. Migrations 161 and 162 "
+                f"backfill every row whose fork point is derivable from the "
+                f"first commit's parent; the remainder had their session "
+                f"link cleared by publish and cannot be recovered.)")
+        return out
 
     def _check_commit_project_matches_branch_project(self):
         """Invariant: a commit's project agrees with its branch's project.
