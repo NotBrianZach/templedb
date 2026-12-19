@@ -159,6 +159,10 @@ class MCPServer:
             "templedb_agent_todo_done":         self.tool_agent_todo_done,
             "templedb_agent_question_add":      self.tool_agent_question_add,
             "templedb_agent_question_answered": self.tool_agent_question_answered,
+            "templedb_agent_decision_record":   self.tool_agent_decision_record,
+            "templedb_agent_decision_supersede": self.tool_agent_decision_supersede,
+            "templedb_agent_evidence_add":      self.tool_agent_evidence_add,
+            "templedb_agent_evidence_retract":  self.tool_agent_evidence_retract,
             "templedb_agent_section_write":     self.tool_agent_section_write,
             # Attaches to the current exchange rather than a section.
             "templedb_agent_suggest_next_prompts": self.tool_agent_suggest_next_prompts,
@@ -806,6 +810,58 @@ class MCPServer:
                         "answer": {"type": "string"}
                     },
                     "required": ["id"]
+                }
+            },
+            {
+                "name": "templedb_agent_decision_record",
+                "description": "Record a durable decision in the * Decisions section. Use when the session actually chooses between alternatives, not for tentative ideas. Include rationale and, when useful, the alternatives considered. Returns a stable id so a later turn can supersede the decision explicitly.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "The decision that was made"},
+                        "rationale": {"type": "string", "description": "Why this option was chosen"},
+                        "alternatives": {"type": "array", "items": {"type": "string"}, "description": "Other serious options considered"}
+                    },
+                    "required": ["text", "rationale"]
+                }
+            },
+            {
+                "name": "templedb_agent_decision_supersede",
+                "description": "Mark an earlier decision as superseded rather than silently contradicting it. Pass the decision id, why it changed, and optionally the replacement decision text.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "replacement": {"type": "string"}
+                    },
+                    "required": ["id", "reason"]
+                }
+            },
+            {
+                "name": "templedb_agent_evidence_add",
+                "description": "Record evidence in the * Evidence section. Use for an observation, test result, measurement, query result, or source that supports a claim. This is evidence, not the conclusion itself: put the claim in supports and the observed fact in text.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "Observed fact or result"},
+                        "supports": {"type": "string", "description": "Claim or decision this evidence bears on"},
+                        "refs": {"type": "array", "items": {"type": "string"}, "description": "File paths, test names, tool ids, URLs, or other provenance refs"},
+                        "strength": {"type": "string", "enum": ["weak", "medium", "strong"], "description": "Optional qualitative weight"}
+                    },
+                    "required": ["text"]
+                }
+            },
+            {
+                "name": "templedb_agent_evidence_retract",
+                "description": "Retract evidence that is no longer reliable. Use when a test was invalid, a measurement was stale, or the observation was misread. Retraction requires a reason.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "reason": {"type": "string"}
+                    },
+                    "required": ["id", "reason"]
                 }
             },
             {
@@ -1921,6 +1977,104 @@ class MCPServer:
                                     {"id": entry_id, "answer": answer})
         return {"content": [{"type": "text", "text": f"question {entry_id} answered"}]}
 
+    def tool_agent_decision_record(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        sid = self._agent_session_id("templedb_agent_decision_record")
+        if isinstance(sid, dict): return sid
+        text = (args.get("text") or "").strip()
+        rationale = (args.get("rationale") or "").strip()
+        if not text or not rationale:
+            return {"content": [{"type": "text",
+                "text": "text and rationale are required"}], "isError": True}
+        alternatives = [x.strip() for x in (args.get("alternatives") or [])
+                        if isinstance(x, str) and x.strip()]
+        import uuid
+        entry_id = uuid.uuid4().hex[:12]
+        entry = {"text": text, "rationale": rationale,
+                 "alternatives": alternatives, "status": "active"}
+        self._agent_persist_and_emit(
+            sid, "decisions", entry_id, entry,
+            "agent.section.decision.add",
+            {"id": entry_id, **entry},
+            summary="Decision recorded")
+        return {"content": [{"type": "text",
+            "text": f"decision {entry_id} recorded"}]}
+
+    def tool_agent_decision_supersede(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        sid = self._agent_session_id("templedb_agent_decision_supersede")
+        if isinstance(sid, dict): return sid
+        entry_id = (args.get("id") or "").strip()
+        reason = (args.get("reason") or "").strip()
+        replacement = (args.get("replacement") or "").strip() or None
+        if not entry_id or not reason:
+            return {"content": [{"type": "text",
+                "text": "id and reason are required"}], "isError": True}
+        from agent import store as _store
+        existing = next((e for e in _store.get_sections(sid).get("decisions", [])
+                         if e.get("id") == entry_id), None)
+        if not existing:
+            return {"content": [{"type": "text",
+                "text": f"no decision {entry_id} in this session"}]}
+        updated = dict(existing)
+        updated["status"] = "superseded"
+        updated["supersede_reason"] = reason
+        if replacement:
+            updated["replacement"] = replacement
+        _store.upsert_section_entry(sid, "decisions", entry_id, updated)
+        _store.create_pending_event(
+            sid, "agent.section.decision.supersede",
+            {"id": entry_id, "reason": reason, "replacement": replacement},
+            "Decision superseded")
+        return {"content": [{"type": "text",
+            "text": f"decision {entry_id} superseded"}]}
+
+    def tool_agent_evidence_add(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        sid = self._agent_session_id("templedb_agent_evidence_add")
+        if isinstance(sid, dict): return sid
+        text = (args.get("text") or "").strip()
+        if not text:
+            return {"content": [{"type": "text",
+                "text": "text is required"}], "isError": True}
+        supports = (args.get("supports") or "").strip() or None
+        refs = [x.strip() for x in (args.get("refs") or [])
+                if isinstance(x, str) and x.strip()]
+        strength = args.get("strength")
+        import uuid
+        entry_id = uuid.uuid4().hex[:12]
+        entry = {"text": text, "supports": supports, "refs": refs,
+                 "strength": strength, "active": True}
+        self._agent_persist_and_emit(
+            sid, "evidence", entry_id, entry,
+            "agent.section.evidence.add",
+            {"id": entry_id, **entry},
+            summary="Evidence recorded")
+        return {"content": [{"type": "text",
+            "text": f"evidence {entry_id} recorded"}]}
+
+    def tool_agent_evidence_retract(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        sid = self._agent_session_id("templedb_agent_evidence_retract")
+        if isinstance(sid, dict): return sid
+        entry_id = (args.get("id") or "").strip()
+        reason = (args.get("reason") or "").strip()
+        if not entry_id or not reason:
+            return {"content": [{"type": "text",
+                "text": "id and reason are required"}], "isError": True}
+        from agent import store as _store
+        existing = next((e for e in _store.get_sections(sid).get("evidence", [])
+                         if e.get("id") == entry_id), None)
+        if not existing:
+            return {"content": [{"type": "text",
+                "text": f"no evidence {entry_id} in this session"}]}
+        updated = dict(existing)
+        updated["active"] = False
+        updated["retract_reason"] = reason
+        _store.upsert_section_entry(sid, "evidence", entry_id, updated)
+        _store.create_pending_event(
+            sid, "agent.section.evidence.retract",
+            {"id": entry_id, "reason": reason},
+            "Evidence retracted")
+        return {"content": [{"type": "text",
+            "text": f"evidence {entry_id} retracted"}]}
+
     def tool_agent_section_write(self, args: Dict[str, Any]) -> Dict[str, Any]:
         sid = self._agent_session_id("templedb_agent_section_write")
         if isinstance(sid, dict): return sid
@@ -2022,7 +2176,10 @@ class MCPServer:
                     "text": r["entry"].get("text"),
                     "created_at": r["created_at"],
                     **({k: r["entry"][k] for k in
-                        ("refs", "priority", "done", "answered", "answer")
+                        ("refs", "priority", "done", "answered", "answer",
+                          "rationale", "alternatives", "status",
+                          "supports", "strength", "active",
+                          "supersede_reason", "replacement", "retract_reason")
                         if k in r["entry"]}),
                 }
                 for r in rows
