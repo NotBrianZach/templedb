@@ -844,8 +844,6 @@ unclaimed so the next redelivery can still prompt."
       (puthash "idZ" t templedb-agent--asks-seen))
     (should (null (gethash "idZ" templedb-agent--asks-seen)))))
 
-(provide 'test-templedb-agent)
-
 ;;;; Roster control-plane hardening ---------------------------------------
 
 (ert-deftest templedb-agent-test/roster-next-attention-prioritizes-human-blockers ()
@@ -924,5 +922,7 @@ unclaimed so the next redelivery can still prompt."
     (should (string-match-p "mode: emacs-lisp-mode" out))
     (should (string-match-p "(message \"hello\")" out))))
 
+
+(provide 'test-templedb-agent)
 
 ;;; test-templedb-agent.el ends here
