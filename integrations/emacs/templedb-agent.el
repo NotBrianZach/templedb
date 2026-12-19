@@ -471,20 +471,28 @@ UPDATER is called with the tool plist and should mutate it in place."
 SECTION-NAME is a string; entries are plists with :id :text :timestamp.")
 
 (defun templedb-agent--modeline-section-badge ()
-  "Return a compact ` [F:n T:n Q:n D:n]' badge for the modeline.
-Empty categories are elided; if every category is empty the whole
-badge is dropped so the modeline stays short in fresh sessions."
+  "Return a compact badge for durable agent-owned state."
   (let* ((findings (length templedb-agent--findings))
+         (decisions (cl-count-if
+                     (lambda (d)
+                       (not (eq (plist-get d :status) 'superseded)))
+                     templedb-agent--decisions))
+         (evidence (cl-count-if
+                    (lambda (e)
+                      (not (eq (plist-get e :active) :json-false)))
+                    templedb-agent--evidence))
          (todos-open (cl-count-if-not (lambda (td) (plist-get td :done))
                                       templedb-agent--todos))
          (qs-open (cl-count-if-not (lambda (q) (plist-get q :answered))
                                    templedb-agent--open-questions))
          (dyns (length templedb-agent--dynamic-section-order))
          (parts (delq nil
-                      (list (when (> findings 0)   (format "F:%d" findings))
+                      (list (when (> findings 0)  (format "F:%d" findings))
+                            (when (> decisions 0) (format "Dc:%d" decisions))
+                            (when (> evidence 0)  (format "E:%d" evidence))
                             (when (> todos-open 0) (format "T:%d" todos-open))
                             (when (> qs-open 0)    (format "Q:%d" qs-open))
-                            (when (> dyns 0)       (format "D:%d" dyns))))))
+                            (when (> dyns 0)       (format "Dy:%d" dyns))))))
     (if parts (concat " [" (mapconcat #'identity parts " ") "]") "")))
 
 ;;;; Renderers for the fixed agent sections
@@ -2700,6 +2708,16 @@ anchors show up in the buffer."
                              :done (alist-get 'done e)
                              :answered (alist-get 'answered e)
                              :answer (alist-get 'answer e)
+                             :rationale (alist-get 'rationale e)
+                             :alternatives (append (alist-get 'alternatives e) nil)
+                             :status (when-let ((s (alist-get 'status e)))
+                                       (intern (if (symbolp s) (symbol-name s) s)))
+                             :supersede-reason (alist-get 'supersede_reason e)
+                             :replacement (alist-get 'replacement e)
+                             :supports (alist-get 'supports e)
+                             :strength (alist-get 'strength e)
+                             :active (alist-get 'active e)
+                             :retract-reason (alist-get 'retract_reason e)
                              :timestamp (alist-get 'timestamp e)))
                      (append raw nil)))))
       (when-let ((f (alist-get 'findings sections)))
