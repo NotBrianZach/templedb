@@ -308,6 +308,50 @@ could bake in polluted Scratch content. Now it MUST NOT."
                  (templedb-agent--section-end 'open-questions))))
       (should (string-match-p "yes, staging too" body)))))
 
+(ert-deftest templedb-agent-test/decision-add-and-supersede ()
+  (templedb-agent-test--in-buffer
+    (templedb-agent--handle-event
+     '((type . "agent.section.decision.add")
+       (data . ((id . "d1")
+                (text . "Use broker")
+                (rationale . "clients are disposable")
+                (alternatives . ["stdio owner"])))))
+    (should (= 1 (length templedb-agent--decisions)))
+    (templedb-agent--handle-event
+     '((type . "agent.section.decision.supersede")
+       (data . ((id . "d1")
+                (reason . "new evidence")
+                (replacement . "Use ACP runtime")))))
+    (let ((d (car templedb-agent--decisions)))
+      (should (eq 'superseded (plist-get d :status)))
+      (should (equal "Use ACP runtime" (plist-get d :replacement))))
+    (let ((body (buffer-substring-no-properties
+                 (templedb-agent--find-section 'decisions)
+                 (templedb-agent--section-end 'decisions))))
+      (should (string-match-p "SUPERSEDED" body))
+      (should (string-match-p "clients are disposable" body)))))
+
+(ert-deftest templedb-agent-test/evidence-add-and-retract ()
+  (templedb-agent-test--in-buffer
+    (templedb-agent--handle-event
+     '((type . "agent.section.evidence.add")
+       (data . ((id . "e1")
+                (text . "three tests failed")
+                (supports . "race exists")
+                (refs . ["test_x"])
+                (strength . "strong")))))
+    (templedb-agent--handle-event
+     '((type . "agent.section.evidence.retract")
+       (data . ((id . "e1") (reason . "fixture invalid")))))
+    (let ((e (car templedb-agent--evidence)))
+      (should (eq :json-false (plist-get e :active)))
+      (should (equal "fixture invalid" (plist-get e :retract-reason))))
+    (let ((body (buffer-substring-no-properties
+                 (templedb-agent--find-section 'evidence)
+                 (templedb-agent--section-end 'evidence))))
+      (should (string-match-p "RETRACTED" body))
+      (should (string-match-p "race exists" body)))))
+
 (ert-deftest templedb-agent-test/dynamic-section-created-and-populated ()
   (templedb-agent-test--in-buffer
     (templedb-agent--handle-event

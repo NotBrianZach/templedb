@@ -56,6 +56,10 @@ class TestMCPToolsRegistration(unittest.TestCase):
                      "templedb_agent_todo_done",
                      "templedb_agent_question_add",
                      "templedb_agent_question_answered",
+                     "templedb_agent_decision_record",
+                     "templedb_agent_decision_supersede",
+                     "templedb_agent_evidence_add",
+                     "templedb_agent_evidence_retract",
                      "templedb_agent_section_write",
                      "templedb_agent_search_sections",
                      "templedb_agent_suggest_next_prompts",
@@ -242,6 +246,53 @@ class TestMCPToolsWithSession(unittest.TestCase):
         self.assertFalse(r2.get("isError"))
         todo = self._sections()["todo"][0]
         self.assertTrue(todo["done"])
+
+    def test_decision_flow_persists_and_supersedes(self):
+        r = self.srv.tools["templedb_agent_decision_record"]({
+            "text": "Use the broker as the process owner",
+            "rationale": "clients should be disposable",
+            "alternatives": ["one process per Emacs buffer", "HTTP-only daemon"],
+        })
+        self.assertFalse(r.get("isError"))
+        decision = self._sections()["decisions"][0]
+        self.assertEqual("active", decision["status"])
+        self.assertEqual("clients should be disposable", decision["rationale"])
+        self.assertEqual(2, len(decision["alternatives"]))
+        r2 = self.srv.tools["templedb_agent_decision_supersede"]({
+            "id": decision["id"],
+            "reason": "ACP server owns the process instead",
+            "replacement": "Use ACP runtime ownership",
+        })
+        self.assertFalse(r2.get("isError"))
+        updated = self._sections()["decisions"][0]
+        self.assertEqual("superseded", updated["status"])
+        self.assertEqual("Use ACP runtime ownership", updated["replacement"])
+        self.assertTrue(any(
+            e["event_type"] == "agent.section.decision.supersede"
+            for e in self._pending_events()))
+
+    def test_evidence_flow_persists_provenance_and_retracts(self):
+        r = self.srv.tools["templedb_agent_evidence_add"]({
+            "text": "ERT reproduced the race three times",
+            "supports": "fixed delay resume is brittle",
+            "refs": ["integrations/emacs/test-templedb-agent.el"],
+            "strength": "strong",
+        })
+        self.assertFalse(r.get("isError"))
+        evidence = self._sections()["evidence"][0]
+        self.assertEqual("strong", evidence["strength"])
+        self.assertEqual("fixed delay resume is brittle", evidence["supports"])
+        r2 = self.srv.tools["templedb_agent_evidence_retract"]({
+            "id": evidence["id"],
+            "reason": "test fixture was invalid",
+        })
+        self.assertFalse(r2.get("isError"))
+        updated = self._sections()["evidence"][0]
+        self.assertFalse(updated["active"])
+        self.assertEqual("test fixture was invalid", updated["retract_reason"])
+        self.assertTrue(any(
+            e["event_type"] == "agent.section.evidence.retract"
+            for e in self._pending_events()))
 
     def test_dynamic_section_write(self):
         r = self.srv.tools["templedb_agent_section_write"]({

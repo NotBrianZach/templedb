@@ -90,7 +90,7 @@ robust to user-typed content that looks like a heading.")
 
 (defconst templedb-agent--section-order
   '(guide now goal context conversation next-prompt
-    findings todo open-questions
+    findings decisions evidence todo open-questions
     notes scratch)
   "Fixed top-level sections in display order.
 Dynamic sections (agent-created at runtime) are appended after this
@@ -120,6 +120,8 @@ Sections are appended in creation order and rendered after `scratch'.")
     (conversation   . "Conversation")
     (next-prompt    . "Next Prompt")
     (findings       . "Findings")
+    (decisions      . "Decisions")
+    (evidence       . "Evidence")
     (todo           . "Todo")
     (open-questions . "Open Questions")
     (notes          . "Notes")
@@ -460,6 +462,8 @@ UPDATER is called with the tool plist and should mutate it in place."
 ;;   agent.section.dynamic.remove {section, id?}
 
 (defvar-local templedb-agent--findings nil "List of finding plists (newest last).")
+(defvar-local templedb-agent--decisions nil "List of decision plists (newest last).")
+(defvar-local templedb-agent--evidence nil "List of evidence plists (newest last).")
 (defvar-local templedb-agent--todos nil "List of todo plists (newest last).")
 (defvar-local templedb-agent--open-questions nil "List of question plists (newest last).")
 (defvar-local templedb-agent--dynamic-sections nil
@@ -467,20 +471,28 @@ UPDATER is called with the tool plist and should mutate it in place."
 SECTION-NAME is a string; entries are plists with :id :text :timestamp.")
 
 (defun templedb-agent--modeline-section-badge ()
-  "Return a compact ` [F:n T:n Q:n D:n]' badge for the modeline.
-Empty categories are elided; if every category is empty the whole
-badge is dropped so the modeline stays short in fresh sessions."
+  "Return a compact badge for durable agent-owned state."
   (let* ((findings (length templedb-agent--findings))
+         (decisions (cl-count-if
+                     (lambda (d)
+                       (not (eq (plist-get d :status) 'superseded)))
+                     templedb-agent--decisions))
+         (evidence (cl-count-if
+                    (lambda (e)
+                      (not (eq (plist-get e :active) :json-false)))
+                    templedb-agent--evidence))
          (todos-open (cl-count-if-not (lambda (td) (plist-get td :done))
                                       templedb-agent--todos))
          (qs-open (cl-count-if-not (lambda (q) (plist-get q :answered))
                                    templedb-agent--open-questions))
          (dyns (length templedb-agent--dynamic-section-order))
          (parts (delq nil
-                      (list (when (> findings 0)   (format "F:%d" findings))
+                      (list (when (> findings 0)  (format "F:%d" findings))
+                            (when (> decisions 0) (format "Dc:%d" decisions))
+                            (when (> evidence 0)  (format "E:%d" evidence))
                             (when (> todos-open 0) (format "T:%d" todos-open))
                             (when (> qs-open 0)    (format "Q:%d" qs-open))
-                            (when (> dyns 0)       (format "D:%d" dyns))))))
+                            (when (> dyns 0)       (format "Dy:%d" dyns))))))
     (if parts (concat " [" (mapconcat #'identity parts " ") "]") "")))
 
 ;;;; Renderers for the fixed agent sections
@@ -512,6 +524,41 @@ badge is dropped so the modeline stays short in fresh sessions."
     (add-text-properties start (point)
                          `(templedb-entry-id ,(plist-get f :id)
                            templedb-entry-section "findings"))))
+
+(defun templedb-agent--pp-decision (d)
+  "Render one decision entry D at point."
+  (let* ((superseded (eq (plist-get d :status) 'superseded))
+         (alts (plist-get d :alternatives))
+         (reason (plist-get d :supersede-reason))
+         (replacement (plist-get d :replacement)))
+    (templedb-agent--pp-stamped
+     "decisions" (plist-get d :id)
+     (format "- %s%s%s%s\n"
+             (if superseded "[SUPERSEDED] " "")
+             (plist-get d :text)
+             (if-let ((r (plist-get d :rationale))) (format " — %s" r) "")
+             (concat
+              (if alts (format " (alternatives: %s)" (mapconcat #'identity alts ", ")) "")
+              (if reason (format " — changed: %s" reason) "")
+              (if replacement (format " → %s" replacement) ""))))))
+
+(defun templedb-agent--pp-evidence (e)
+  "Render one evidence entry E at point."
+  (let* ((active (not (eq (plist-get e :active) :json-false)))
+         (supports (plist-get e :supports))
+         (refs (plist-get e :refs))
+         (strength (plist-get e :strength))
+         (reason (plist-get e :retract-reason)))
+    (templedb-agent--pp-stamped
+     "evidence" (plist-get e :id)
+     (format "- %s%s%s%s%s\n"
+             (if active "" "[RETRACTED] ")
+             (plist-get e :text)
+             (if supports (format " ⇒ %s" supports) "")
+             (if strength (format " ~%s~" strength) "")
+             (concat
+              (if refs (format " (refs: %s)" (mapconcat #'identity refs ", ")) "")
+              (if reason (format " — retracted: %s" reason) ""))))))
 
 (defun templedb-agent--pp-todo (todo)
   "Render one todo entry TODO at point."
@@ -651,6 +698,14 @@ when the agent has written new state into the section."
 (defun templedb-agent--rerender-findings ()
   (templedb-agent--rerender-section
    'findings #'templedb-agent--pp-finding templedb-agent--findings))
+
+(defun templedb-agent--rerender-decisions ()
+  (templedb-agent--rerender-section
+   'decisions #'templedb-agent--pp-decision templedb-agent--decisions))
+
+(defun templedb-agent--rerender-evidence ()
+  (templedb-agent--rerender-section
+   'evidence #'templedb-agent--pp-evidence templedb-agent--evidence))
 
 (defun templedb-agent--rerender-todos ()
   (templedb-agent--rerender-section
@@ -1078,6 +1133,42 @@ project's repo path.")
        (templedb-agent--section-remove-entry
         'templedb-agent--findings (alist-get 'id data)
         #'templedb-agent--rerender-findings))
+      ("agent.section.decision.add"
+       (templedb-agent--section-add-entry
+        'templedb-agent--decisions
+        (list :id (alist-get 'id data)
+              :text (alist-get 'text data)
+              :rationale (alist-get 'rationale data)
+              :alternatives (append (alist-get 'alternatives data) nil)
+              :status 'active
+              :timestamp (format-time-string "%FT%T"))
+        #'templedb-agent--rerender-decisions))
+      ("agent.section.decision.supersede"
+       (templedb-agent--section-update-entry
+        'templedb-agent--decisions (alist-get 'id data)
+        (lambda (d)
+          (plist-put d :status 'superseded)
+          (plist-put d :supersede-reason (alist-get 'reason data))
+          (plist-put d :replacement (alist-get 'replacement data)))
+        #'templedb-agent--rerender-decisions))
+      ("agent.section.evidence.add"
+       (templedb-agent--section-add-entry
+        'templedb-agent--evidence
+        (list :id (alist-get 'id data)
+              :text (alist-get 'text data)
+              :supports (alist-get 'supports data)
+              :refs (append (alist-get 'refs data) nil)
+              :strength (alist-get 'strength data)
+              :active t
+              :timestamp (format-time-string "%FT%T"))
+        #'templedb-agent--rerender-evidence))
+      ("agent.section.evidence.retract"
+       (templedb-agent--section-update-entry
+        'templedb-agent--evidence (alist-get 'id data)
+        (lambda (e)
+          (plist-put e :active :json-false)
+          (plist-put e :retract-reason (alist-get 'reason data)))
+        #'templedb-agent--rerender-evidence))
       ("agent.section.todo.add"
        (templedb-agent--section-add-entry
         'templedb-agent--todos
@@ -1431,6 +1522,10 @@ Must be called from the command loop, never from a process filter."
     ;; Empty on fresh render; populated via `agent.section.*' events.
     (templedb-agent--insert-section 'findings "Findings")
     (insert "\n\n")
+    (templedb-agent--insert-section 'decisions "Decisions")
+    (insert "\n\n")
+    (templedb-agent--insert-section 'evidence "Evidence")
+    (insert "\n\n")
     (templedb-agent--insert-section 'todo "Todo")
     (insert "\n\n")
     (templedb-agent--insert-section 'open-questions "Open Questions")
@@ -1445,6 +1540,8 @@ Must be called from the command loop, never from a process filter."
     (setq templedb-agent--dynamic-section-order nil)
     (setq templedb-agent--dynamic-sections nil)
     (setq templedb-agent--findings nil)
+    (setq templedb-agent--decisions nil)
+    (setq templedb-agent--evidence nil)
     (setq templedb-agent--todos nil)
     (setq templedb-agent--open-questions nil)
 
@@ -2611,11 +2708,27 @@ anchors show up in the buffer."
                              :done (alist-get 'done e)
                              :answered (alist-get 'answered e)
                              :answer (alist-get 'answer e)
+                             :rationale (alist-get 'rationale e)
+                             :alternatives (append (alist-get 'alternatives e) nil)
+                             :status (when-let ((s (alist-get 'status e)))
+                                       (intern (if (symbolp s) (symbol-name s) s)))
+                             :supersede-reason (alist-get 'supersede_reason e)
+                             :replacement (alist-get 'replacement e)
+                             :supports (alist-get 'supports e)
+                             :strength (alist-get 'strength e)
+                             :active (alist-get 'active e)
+                             :retract-reason (alist-get 'retract_reason e)
                              :timestamp (alist-get 'timestamp e)))
                      (append raw nil)))))
       (when-let ((f (alist-get 'findings sections)))
         (setq templedb-agent--findings (funcall entries-to-plist f))
         (templedb-agent--rerender-findings))
+      (when-let ((ds (alist-get 'decisions sections)))
+        (setq templedb-agent--decisions (funcall entries-to-plist ds))
+        (templedb-agent--rerender-decisions))
+      (when-let ((es (alist-get 'evidence sections)))
+        (setq templedb-agent--evidence (funcall entries-to-plist es))
+        (templedb-agent--rerender-evidence))
       (when-let ((tds (alist-get 'todo sections)))
         (setq templedb-agent--todos (funcall entries-to-plist tds))
         (templedb-agent--rerender-todos))
