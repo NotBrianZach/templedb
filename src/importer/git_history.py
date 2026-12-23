@@ -373,14 +373,46 @@ class GitHistoryImporter:
         # Get or create branch (assume main for now, will be updated by ref import)
         branch_id = self.vcs_repo.get_or_create_branch(self.project_id, 'main')
 
-        # Create commit record
+        # Create commit record.
+        #
+        # `commit_hash` is the NATIVE id and `git_commit_hash` is the git
+        # SHA. This line used to pass `commit_hash=commit.hash`, putting
+        # a 40-char lowercase SHA into the native-id column -- which is
+        # the precise defect migration 126 was written to clean up, and
+        # which it names at this call site in its own header. 126 fixed
+        # the DATA and not the WRITER, so the next history import put it
+        # straight back: oeisgame's 38 non-canonical rows were all
+        # written after 126 was applied, and `commit_hash_is_canonical`
+        # reports them.
+        #
+        # The minted id matches 126's rule exactly -- upper(substr(sha,
+        # 1, 16)) -- so it is deterministic, derived from the SHA so the
+        # link stays legible, and the same shape as every other native
+        # id. The raw SHA is not lost: it goes to git_commit_hash, and
+        # `get_commit_by_hash` matches EITHER column, so every existing
+        # reference to a lowercase SHA in a report, handoff or commit
+        # message still resolves.
+        native_hash = commit.hash[:16].upper()
+
         commit_id = self.vcs_repo.create_commit(
             project_id=self.project_id,
             branch_id=branch_id,
-            commit_hash=commit.hash,
+            commit_hash=native_hash,
             author=commit.author,
             message=commit.message,
             parent_hash=commit.parent_hashes[0] if commit.parent_hashes else None
+        )
+
+        # Record the git SHA. Written immediately rather than in a later
+        # pass because the parent lookup in create_commit resolves
+        # `parent_hash` (a raw SHA) through git_commit_hash, and commits
+        # arrive in topological order -- so a child imported next must
+        # find its parent's SHA already stored, or its parent link is
+        # silently dropped.
+        self.vcs_repo.execute(
+            "UPDATE vcs_commits SET git_commit_hash = ? WHERE id = ?",
+            (commit.hash, commit_id),
+            commit=False
         )
 
         # Store additional metadata

@@ -2688,7 +2688,14 @@ CREATE TABLE IF NOT EXISTS vcs_commits (
     branch_id INTEGER NOT NULL REFERENCES vcs_branches(id) ON DELETE CASCADE,
 
     -- Commit identity
-    commit_hash TEXT NOT NULL UNIQUE,  -- SHA-256 of commit content
+    -- Unique WITHIN a project, by the UNIQUE(project_id, commit_hash)
+    -- below -- NOT globally. Migration 168 dropped a column-level
+    -- UNIQUE that sat here alongside it: being strictly stronger it was
+    -- the one that fired, which made a commit id global and meant two
+    -- projects could never hold the same commit. A fork, a vendored
+    -- subtree, or a clone imported to verify against all legitimately
+    -- do.
+    commit_hash TEXT NOT NULL,  -- native id; see migration 126
     parent_commit_id INTEGER REFERENCES vcs_commits(id),
     merge_parent_commit_id INTEGER REFERENCES vcs_commits(id),  -- for merges
 
