@@ -65,7 +65,7 @@ from cli.commands import (
     file, tutorial, dev, deploy_history,
     reports, edit, source, intent, entity, handoff, tool, provenance,
     reconcile, summary, hygiene, sync, claims, reload, nix_store,
-    device, impact, verify, context,
+    device, impact, verify, context, knowledge,
 )
 from cli.commands import test as test_cmd
 from cli.core import cli
@@ -347,6 +347,7 @@ def register_all():
     # direction provenance came from. Registered next to it so the pair
     # is discoverable together in `templedb --help`.
     impact.register(cli)
+    knowledge.register(cli)
 
     # `verify` consumes impact (the affected set) and doctor (the check
     # roster), so it registers after the first and is grouped with the

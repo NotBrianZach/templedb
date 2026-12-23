@@ -196,7 +196,14 @@ COMMAND_GROUPS: Dict[str, tuple] = {
     'Deployment': ('deploy', 'build', 'push', 'validate', 'reload'),
     'NixOS & Nix': ('nixos', 'config', 'nix', 'config-ast', 'ast'),
     'Storage & Sync': ('storage', 'sync'),
+    # `inspect` and `why` lead this group deliberately: they are the
+    # reference-addressed front doors to everything after them, and a
+    # reader who finds them first does not need to know which of
+    # `entity`, `provenance`, `claims` or `impact` owns the fact they
+    # are after. The specific commands stay listed because they are
+    # where the precise control lives.
     'Entity graph & provenance': (
+        'inspect', 'why',
         'entity', 'ingest', 'provenance', 'intent', 'report', 'reports',
         'claims', 'hygiene', 'tool', 'device', 'impact',
     ),

@@ -39,9 +39,70 @@ logger = get_logger(__name__)
 class ImpactCommands(Command):
     """Impact analysis over the entity graph."""
 
+    def _seed_from_ref(self, args) -> int:
+        """Lower `--ref` onto this command's seed arguments.
+
+        Returns 0 to continue, non-zero to abort. Mutates `args`, which
+        is how every other flag reaches `imp.analyze` — translating here
+        rather than inside the service keeps the reference language a
+        CLI concern, so the service keeps taking the same five
+        unambiguous seed forms it always has.
+
+        A project named by the reference fills in a missing positional
+        slug but never overrides one that was supplied: an explicit
+        argument outranks an inferred one, and silently re-pointing a
+        piped reference at a different project is the failure mode
+        `EntityRef.with_project` exists to prevent.
+        """
+        from cli import references as refs
+        parsed = refs.parse(args.ref, project=args.project_slug)
+
+        if parsed.project and not args.project_slug:
+            args.project_slug = parsed.project
+
+        kind = parsed.kind
+        if kind == 'File':
+            args.path = parsed.external_ref
+        elif kind == 'Symbol':
+            args.symbol = parsed.external_ref
+        elif kind == 'Commit':
+            args.commit = parsed.external_ref
+        elif kind:
+            graph_ref = parsed.graph_ref
+            if graph_ref is None:
+                logger.error(
+                    f"--ref {args.ref!r} is a {kind} with no project; write "
+                    f"it as {kind}/<slug>/{parsed.external_ref} or pass the "
+                    f"slug positionally")
+                return 1
+            args.entity = f"{kind}/{graph_ref}"
+        else:
+            # No kind named and none inferable: treat it as a path, the
+            # overwhelmingly common bare reference on this CLI.
+            args.path = parsed.external_ref
+        return 0
+
     def impact(self, args) -> int:
         from db_utils import get_project_by_slug
         from services import impact_service as imp
+
+        # `--ref` accepts the shared reference language (cli/references)
+        # and lowers it onto the seed form this command already takes,
+        # so that `--refs` output from any other command can be piped
+        # here without the caller knowing which flag a Symbol wants and
+        # which a Commit wants. Additive: every existing invocation
+        # resolves exactly as before, because nothing below runs unless
+        # --ref was given.
+        if getattr(args, 'ref', None):
+            rc = self._seed_from_ref(args)
+            if rc:
+                return rc
+
+        if not args.project_slug:
+            logger.error(
+                "No project. Pass it positionally, or give a --ref that "
+                "names one (File/<slug>/<path>), or run from a project root.")
+            return 1
 
         project = get_project_by_slug(args.project_slug)
         if not project:
@@ -53,7 +114,8 @@ class ImpactCommands(Command):
         if not any(seed_forms):
             logger.error(
                 "Give a path, or one of --symbol / --commit / --entity / "
-                "--diff. `templedb impact <slug> <path>` is the common case.")
+                "--diff / --ref. `templedb impact <slug> <path>` is the "
+                "common case.")
             return 1
 
         try:
@@ -313,10 +375,19 @@ def register(cli):
     parser = cli.register_command(
         'impact', None,
         help_text='What else is implicated by a change here (entity graph)')
-    parser.add_argument('project_slug', help='Project slug')
+    # Optional only so that `--ref File/<slug>/<path>` can supply the
+    # project instead. One bare positional still means the slug, exactly
+    # as before — nargs='?' only adds the zero-positional case, which
+    # used to be an argparse error.
+    parser.add_argument('project_slug', nargs='?', help='Project slug')
     parser.add_argument(
         'path', nargs='?',
         help='Repo-relative path to analyse (the common case)')
+    parser.add_argument(
+        '--ref',
+        help='Seed from a shared entity reference (file:/symbol:/commit: or '
+             'Kind/slug/rest), so `--refs` output from another command can '
+             'be piped straight in')
     parser.add_argument(
         '--symbol',
         help='Start from a Symbol instead: full <slug>:<file>:<name> ref '
