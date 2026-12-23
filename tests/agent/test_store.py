@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
-from tests.agent.conftest import setup_test_db, teardown_test_db
+from tests.agent.conftest import setup_test_db, teardown_test_db, orphan_run
 
 
 class TestStore(unittest.TestCase):
@@ -186,6 +186,10 @@ class TestStore(unittest.TestCase):
         from agent.store import create_session, create_run, recover_interrupted_sessions, get_run
         session = create_session('fake')
         run = create_run(session['id'])
+        # Recovery asks whether the run's OWNER is gone, not whether the
+        # run looks busy (migration 164). `create_run` stamps this live
+        # test process, which is correctly not recoverable.
+        orphan_run(run['id'])
         recovered = recover_interrupted_sessions()
         self.assertIn(session['id'], recovered)
         run = get_run(run['id'])

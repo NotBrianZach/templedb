@@ -16,6 +16,7 @@ record one must never fail the work that produced the evidence. Until
 migration 116 is applied these functions no-op silently (the migrator
 reads site-packages/migrations, so a nix rebuild lands it).
 """
+import hashlib
 import json
 from typing import Iterable, List, Optional
 
@@ -32,15 +33,32 @@ _ready_cache: Optional[bool] = None
 
 
 def _ready() -> bool:
-    """True once migration 116 has landed. Cached — the answer only
-    changes across a restart."""
+    """True once the claims schema this module writes has landed.
+
+    Cached — the answer only changes across a restart.
+
+    Checks for migration 165's `scope_hash` as well as migration 116's
+    table, because the deployed build routinely runs ahead of or behind
+    the applied schema (TEMPLEDB_DEV_MODE, and the rebuild-then-migrate
+    ordering). With only the table check, new code against a pre-165
+    database throws on every INSERT — and since this module is
+    deliberately best-effort, each throw is swallowed at debug level.
+    Claim recording would stop dead and say nothing. Reporting "not
+    ready" instead is the behaviour this function already defines for
+    exactly that situation, and `ready()` is what callers use to tell
+    "no claims recorded" apart from "migration not applied".
+    """
     global _ready_cache
     if _ready_cache is None:
         try:
             from db_utils import query_one
-            _ready_cache = query_one(
+            table = query_one(
                 "SELECT 1 AS ok FROM sqlite_master "
                 "WHERE type='table' AND name='claims'"
+            ) is not None
+            _ready_cache = table and query_one(
+                "SELECT 1 AS ok FROM pragma_table_info('claims') "
+                "WHERE name='scope_hash'"
             ) is not None
         except Exception:
             _ready_cache = False
@@ -51,6 +69,74 @@ def ready() -> bool:
     """Public: have the claims tables landed yet? Callers use this to
     tell "no claims recorded" apart from "migration 116 not applied"."""
     return _ready()
+
+
+# ── Scope identity (migration 165) ──────────────────────────────────
+#
+# CLAIMS_CALCULUS.md defines σ(c) = ⟨project, commit, host, inputs⟩, but
+# migration 116 keyed the table on three quarters of it and this module
+# then *overwrote* the remaining quarter on every re-assertion. Two
+# machines asserting the same statement at the same revision collapsed
+# into one claim whose host was whoever wrote last and whose evidence
+# was the union of both. Scope is identity now, and the digest below is
+# what carries the half of it that SQLite's UNIQUE cannot.
+
+_NO_SCOPE = ""
+
+
+def _canonical_inputs(inputs: Optional[dict]) -> Optional[str]:
+    """Serialise `inputs` so that key order cannot change the scope.
+
+    `{"a": 1, "b": 2}` and `{"b": 2, "a": 1}` are the same inputs and
+    must hash the same; `json.dumps` with default settings preserves
+    insertion order and would make them two scopes. Sorted keys and
+    compact separators make the text itself canonical, so the stored
+    `inputs_json` and the digest computed from it can never disagree.
+    """
+    if inputs is None:
+        return None
+    return json.dumps(inputs, sort_keys=True, separators=(",", ":"))
+
+
+def _scope_hash(host_name: Optional[str],
+                canonical_inputs: Optional[str]) -> str:
+    """Digest of the (host, inputs) half of a claim's scope.
+
+    Returns `''` — not a hash of two NULLs — when the claim is
+    host-independent and input-free. That sentinel is load-bearing in
+    two directions:
+
+      * It is what migration 165 backfilled onto all 2,899 pre-existing
+        rows (every one of which has NULL host and NULL inputs), so
+        doctor's hourly upsert keeps matching its own rows across the
+        migration instead of inserting 2,897 duplicates.
+      * It keeps the common case readable in the table. A fixed digest
+        standing for "no scope" would be a magic constant nobody could
+        recognise on sight.
+
+    A NOT NULL digest rather than putting host_name and inputs_json
+    directly in the UNIQUE constraint: SQLite treats NULLs as distinct
+    there, so with host_name NULL every row would be unique, ON CONFLICT
+    would never fire, and the upsert would silently become an insert.
+    """
+    if host_name is None and canonical_inputs is None:
+        return _NO_SCOPE
+    payload = json.dumps(
+        {"host": host_name, "inputs": canonical_inputs},
+        sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def scope_hash(host_name: Optional[str] = None,
+               inputs: Optional[dict] = None) -> str:
+    """Public: the scope key for a (host, inputs) pair.
+
+    Callers that need to look a claim up by its full scope — rather than
+    asserting one — use this so the hashing rule lives in exactly one
+    place.
+    """
+    return _scope_hash(host_name, _canonical_inputs(inputs))
 
 
 def assert_claim(project_id: int,
@@ -80,28 +166,38 @@ def assert_claim(project_id: int,
         return None
     try:
         from db_utils import execute, query_one
+        inputs_json = _canonical_inputs(inputs)
+        scope = _scope_hash(host_name, inputs_json)
         execute(
             """INSERT INTO claims
                    (statement, project_id, commit_id, host_name, inputs_json,
-                    warrant_kind, warrant_gloss, asserted_by, report_ref)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(project_id, commit_id, statement) DO UPDATE SET
+                    scope_hash, warrant_kind, warrant_gloss, asserted_by,
+                    report_ref)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(project_id, commit_id, statement, scope_hash)
+                 DO UPDATE SET
                     updated_at    = datetime('now'),
                     warrant_kind  = excluded.warrant_kind,
                     warrant_gloss = excluded.warrant_gloss,
-                    inputs_json   = excluded.inputs_json,
-                    host_name     = excluded.host_name,
                     asserted_by   = excluded.asserted_by,
                     report_ref    = COALESCE(excluded.report_ref, claims.report_ref)""",
-            (statement, project_id, commit_id, host_name,
-             json.dumps(inputs) if inputs is not None else None,
-             warrant_kind, warrant_gloss, asserted_by, report_ref),
+            (statement, project_id, commit_id, host_name, inputs_json,
+             scope, warrant_kind, warrant_gloss, asserted_by, report_ref),
         )
+        # host_name and inputs_json are deliberately NOT in the SET list
+        # any more. They are identity now — a row that matched this
+        # conflict target already agrees about them — so assigning them
+        # could only ever be a no-op or a lie. It used to be the lie:
+        # with scope outside the key, a second host re-asserting the
+        # same sentence rewrote the first host's scope and kept its
+        # evidence (migration 165).
+        #
         # Re-read rather than trusting lastrowid: on the DO UPDATE path
         # it refers to no row we want.
         row = query_one(
-            "SELECT id FROM claims WHERE project_id=? AND commit_id=? AND statement=?",
-            (project_id, commit_id, statement),
+            "SELECT id FROM claims WHERE project_id=? AND commit_id=? "
+            "AND statement=? AND scope_hash=?",
+            (project_id, commit_id, statement, scope),
         )
         if not row:
             return None
@@ -131,7 +227,9 @@ def assert_claim(project_id: int,
 def undercut_claim(project_id: int,
                    commit_id: int,
                    statement: str,
-                   evidence: Iterable[dict] = ()) -> Optional[int]:
+                   evidence: Iterable[dict] = (),
+                   host_name: Optional[str] = None,
+                   inputs: Optional[dict] = None) -> Optional[int]:
     """Attach contrary evidence to an existing claim at this revision.
 
     The counterpart to `assert_claim`, and the thing that makes "absence
@@ -160,6 +258,16 @@ def undercut_claim(project_id: int,
     Returns the claim id when one existed to undercut, else None — a
     proposition nobody asserted needs no defeater, and saying so is not
     an error.
+
+    `host_name`/`inputs` name the SCOPE being undercut, and default to
+    the host-independent one. Since migration 165 a statement can exist
+    at one revision under several scopes, and a defeater has to land on
+    the scope whose evidence was actually contradicted — attaching
+    "the check failed on host B" to host A's claim would manufacture a
+    defeat nobody observed, which is the mirror image of the collapse
+    that migration removed. Every current caller is host-independent
+    (doctor asserts and undercuts without a host), so the default
+    reproduces today's behaviour exactly.
     """
     if not _ready() or not commit_id:
         return None
@@ -167,8 +275,9 @@ def undercut_claim(project_id: int,
         from db_utils import query_one
         row = query_one(
             "SELECT id FROM claims WHERE project_id=? AND commit_id=? "
-            "AND statement=?",
-            (project_id, commit_id, statement),
+            "AND statement=? AND scope_hash=?",
+            (project_id, commit_id, statement,
+             _scope_hash(host_name, _canonical_inputs(inputs))),
         )
         if not row:
             return None

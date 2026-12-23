@@ -677,13 +677,25 @@ class TestClaims:
         assert claim is not None
         assert claim['commit_id'] == fixture_project["commit_id"]
         assert claim['host_name'] == ident.host_name
+        # inputs_json is SCOPE, not provenance (migration 165 made it
+        # identity-bearing; see ExecutionIdentity.claim_inputs). It
+        # carries the full tree digest and nothing that merely describes
+        # one observation -- env_digest, resolution and session_id would
+        # each mint a separate claim for the same proposition.
         inputs = json.loads(claim['inputs_json'])
-        assert inputs['tree_digest'] == ident.tree_digest
-        assert inputs['env_digest'] == ident.env_digest
-        assert inputs['resolution'] == 'matched-commit'
-        # Host and tree belong in the statement: UNIQUE is on
-        # (project, commit, statement), so a scope-free statement made
-        # two hosts' runs upsert into one row.
+        assert inputs == {"tree_digest": ident.tree_digest}
+
+        # The dropped conditions stay recoverable, per-run, through the
+        # evidence join claim_inputs' docstring points at.
+        identity_row = query_one(
+            "SELECT env_digest, resolution FROM test_run_identity "
+            "WHERE project_id = ?", (fixture_project["project_id"],))
+        assert identity_row['env_digest'] == ident.env_digest
+        assert identity_row['resolution'] == 'matched-commit'
+
+        # Host and tree are in the statement too. That predates 165 and
+        # stays: they genuinely make it a different proposition, and the
+        # statement is what a human reads.
         assert ident.host_name in claim['statement']
         assert ident.tree_digest[:12] in claim['statement']
 

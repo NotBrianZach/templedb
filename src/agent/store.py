@@ -5,6 +5,8 @@ Uses db_utils for connection pooling and transactions.
 """
 import json
 import logging
+import os
+import socket
 import sqlite3
 import time
 import uuid
@@ -23,6 +25,89 @@ _logger = logging.getLogger(__name__)
 
 def _now():
     return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# --- Run ownership (migration 164) ---------------------------------
+#
+# A run's owner is a process identity, not a lease. See
+# migrations/164_agent_run_ownership.sql for why a renewal timer is the
+# wrong mechanism (it expires under a slow model turn and marks a live
+# run dead, which is the bug being fixed).
+
+
+def _pid_start_ticks(pid):
+    """Return field 22 of /proc/PID/stat as a string, or None.
+
+    The process's start time in clock ticks since boot. Pids recycle, so
+    (pid, start) is an identity where a bare pid is only a guess — and a
+    recycled pid reading as "owner still alive" would strand its run as
+    permanently unrecoverable.
+
+    `/proc` is the authority rather than `os.kill(pid, 0)`, matching the
+    convention in entity.py's active_sessions_have_live_processes: kill
+    raises EPERM for a live process owned by another user, which reads
+    as "dead" for the wrong reason.
+
+    The field is read by splitting on the LAST ')' because comm (field
+    2) is parenthesised and may itself contain spaces or parens —
+    splitting the line naively mis-indexes every field after it.
+    """
+    try:
+        with open(f"/proc/{int(pid)}/stat", "r") as fh:
+            raw = fh.read()
+        fields = raw[raw.rindex(")") + 2:].split()
+        # stat field 22 == index 19 after comm and state are consumed.
+        return fields[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def current_owner():
+    """Identity of this process, as stamped onto runs it starts."""
+    pid = os.getpid()
+    return {
+        "owner_host": socket.gethostname(),
+        "owner_pid": pid,
+        "owner_pid_start": _pid_start_ticks(pid),
+    }
+
+
+def run_owner_is_live(run):
+    """Is the process that started RUN still running?
+
+    Three answers, and the distinction between the last two is the whole
+    point:
+
+      True   the owning process exists on this host with the same start
+             time — the run is genuinely in flight and must not be
+             touched.
+      False  this host owns the row and the process is gone, or the row
+             predates migration 164 and has no owner at all. Recoverable.
+      False  ...but NOT for another host's runs: see below.
+
+    A run owned by a DIFFERENT host returns True ("not mine to recover").
+    This process cannot see that host's /proc, so it has no evidence of
+    death, and the honest reading of no-evidence is "leave it alone" —
+    that host's own broker recovers it on its next start. Guessing the
+    other way lets any machine sharing this DB interrupt every other
+    machine's live runs.
+    """
+    if not run:
+        return False
+    host = run["owner_host"] if "owner_host" in run.keys() else None
+    pid = run["owner_pid"] if "owner_pid" in run.keys() else None
+    start = run["owner_pid_start"] if "owner_pid_start" in run.keys() else None
+
+    if not host or not pid:
+        return False  # unowned / pre-164: recoverable
+    if host != socket.gethostname():
+        return True   # not ours to judge, so not ours to interrupt
+    observed = _pid_start_ticks(pid)
+    if observed is None:
+        return False  # process gone
+    if start and observed != start:
+        return False  # pid recycled: a different process wears it now
+    return True
 
 
 def _retry_on_lock(fn, max_retries=3, base_delay=0.5):
@@ -200,12 +285,20 @@ def update_session_title(session_id, title):
 # --- Runs ---
 
 def create_run(session_id):
-    """Create a new run within a session. Returns the full run row."""
+    """Create a new run within a session. Returns the full run row.
+
+    Stamps this process as the run's owner. A run that does not name its
+    owner can only be recovered by guessing from `status`, and under the
+    broker that guess marks live runs interrupted (migration 164).
+    """
     now = _now()
+    owner = current_owner()
     run_id = execute(
-        """INSERT INTO agent_runs (session_id, status, started_at)
-           VALUES (?, ?, ?)""",
-        (session_id, RUN_STATUS_RUNNING, now),
+        """INSERT INTO agent_runs (session_id, status, started_at,
+                                   owner_host, owner_pid, owner_pid_start)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (session_id, RUN_STATUS_RUNNING, now,
+         owner["owner_host"], owner["owner_pid"], owner["owner_pid_start"]),
     )
     return query_one("SELECT * FROM agent_runs WHERE id = ?", (run_id,))
 
@@ -908,17 +1001,30 @@ def get_work_log(project_id=None, limit=50):
 # --- Recovery ---
 
 def recover_interrupted_sessions():
-    """Find sessions that were running when the process died.
-    Mark their runs as interrupted and sessions as interrupted.
-    Returns list of recovered session IDs.
+    """Find sessions that were running when their owning process died.
+
+    Mark their runs as interrupted and sessions as interrupted. Returns
+    the list of recovered session IDs.
+
+    `status = 'running'` alone used to be the whole test, which read
+    every live run as orphaned. That was sound while one stdio process
+    owned every run it could see, and stopped being sound with the
+    broker: recovery now has to ask whether the run's *owner* is gone,
+    not whether the run looks busy. `run_owner_is_live` answers that
+    from process identity, and declines to judge another host's runs at
+    all (migration 164).
+
+    Still safe to call on every process start, which is the point —
+    the broker calls it once in `start()` and clients never do.
     """
-    # Find runs that are still 'running' (orphaned by crash)
-    orphaned_runs = query_all(
+    candidates = query_all(
         "SELECT * FROM agent_runs WHERE status = ?",
         (RUN_STATUS_RUNNING,),
     )
     recovered = set()
-    for run in orphaned_runs:
+    for run in candidates:
+        if run_owner_is_live(run):
+            continue
         complete_run(run["id"], status=RUN_STATUS_INTERRUPTED,
                      error_text="Process terminated unexpectedly")
         update_session_status(run["session_id"], "interrupted")

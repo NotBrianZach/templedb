@@ -227,13 +227,42 @@ class AgentService:
                            model=session.get("model"))
             self._providers[session["id"]] = provider
 
-        # Recover if needed
+        # Attach, which is not the same as recover.
+        #
+        # This used to mark any session found RUNNING as interrupted,
+        # along with its newest run. The inference was "if it says
+        # running and I am only now opening it, the process that set
+        # that is dead" — true while a session's owner was whoever held
+        # the stdio pipe, and false under the broker, where one service
+        # outlives many client connections and a second client may
+        # attach to a genuinely running session. The result was a live
+        # run marked interrupted in the DB while the provider carried on
+        # streaming into it: the in-memory run stayed `running`, so the
+        # two readers disagreed and the loser was the DB — which is what
+        # the roster, `fleet` and every out-of-process tool read.
+        #
+        # ProtocolServer's `recover_on_start=False` was meant to prevent
+        # exactly this, but it only gates the explicit `recover()` call;
+        # this block ran on every attach regardless and defeated it.
+        #
+        # So ask the question recovery actually turns on, and ask it of
+        # the run rather than the session: is the process that started
+        # this run still alive? Ownership is recorded (migration 164),
+        # so this is an observation now, not a guess.
         if session["status"] == SESSION_RUNNING:
-            store.update_session_status(session["id"], SESSION_INTERRUPTED)
             latest_run = store.get_latest_run(session["id"])
-            if latest_run and latest_run["status"] == RUN_STATUS_RUNNING:
-                store.complete_run(latest_run["id"], status=RUN_STATUS_INTERRUPTED,
-                                   error_text="Session reopened after interruption")
+            run_is_live = (
+                latest_run
+                and latest_run["status"] == RUN_STATUS_RUNNING
+                and (session["id"] in self._active_run
+                     or store.run_owner_is_live(latest_run))
+            )
+            if not run_is_live:
+                store.update_session_status(session["id"], SESSION_INTERRUPTED)
+                if latest_run and latest_run["status"] == RUN_STATUS_RUNNING:
+                    store.complete_run(
+                        latest_run["id"], status=RUN_STATUS_INTERRUPTED,
+                        error_text="Session reopened after interruption")
 
         return store.get_session(session["id"])
 

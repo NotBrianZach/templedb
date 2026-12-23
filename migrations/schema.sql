@@ -113,8 +113,19 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     started_at TEXT NOT NULL DEFAULT (datetime('now')),
     completed_at TEXT,
     last_event_sequence INTEGER NOT NULL DEFAULT 0,
-    error_text TEXT
+    error_text TEXT,
+    -- Migration 164. Ownership is recorded, not inferred from
+    -- status='running': under the broker a second client attaching to a
+    -- live session is otherwise indistinguishable from a crash. NULL on
+    -- rows older than the migration, read as "unowned" = recoverable.
+    owner_host TEXT,
+    owner_pid INTEGER,
+    owner_pid_start TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_agent_runs_owner
+    ON agent_runs(owner_host, status)
+    WHERE status = 'running';
 
 CREATE TABLE IF NOT EXISTS agent_session_notes (
     session_id INTEGER PRIMARY KEY REFERENCES agent_sessions(id),
@@ -463,6 +474,14 @@ CREATE TABLE IF NOT EXISTS claims (
     host_name       TEXT,               -- NULL = host-independent
     inputs_json     TEXT,               -- template values, flags, env
 
+    -- Migration 165. Digest of the (host_name, inputs) half of the
+    -- scope, carrying it into the UNIQUE constraint below. '' means
+    -- "host-independent, no inputs" -- a sentinel rather than a hash of
+    -- two NULLs, because that is what every pre-165 row backfilled to
+    -- and what keeps doctor's hourly upsert matching its own rows.
+    -- Computed by claims_service._scope_hash.
+    scope_hash      TEXT NOT NULL DEFAULT '',
+
     -- ---- Warrant: names the inference rule, not the conclusion ----
     -- Checkers land in phase 2, keyed by this column. 'asserted' means
     -- there is no predicate and never will be — an agent's say-so,
@@ -481,9 +500,11 @@ CREATE TABLE IF NOT EXISTS claims (
     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
 
-    -- Re-running the same work at the same revision is a re-observation,
-    -- not a second claim.
-    UNIQUE(project_id, commit_id, statement)
+    -- Re-running the same work at the same revision AND the same scope
+    -- is a re-observation, not a second claim. Re-running it on another
+    -- host is a different claim -- which the pre-165 key could not say,
+    -- so it merged the two and kept both machines' evidence.
+    UNIQUE(project_id, commit_id, statement, scope_hash)
 );
 
 CREATE TABLE IF NOT EXISTS code_cluster_files (

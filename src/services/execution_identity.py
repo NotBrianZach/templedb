@@ -219,22 +219,43 @@ class ExecutionIdentity:
         return self.resolution == MATCHED
 
     def claim_inputs(self) -> Dict[str, Any]:
-        """The execution conditions, for `claims.inputs_json`.
+        """The SCOPE of the claim, for `claims.inputs_json`.
 
-        Small on purpose. The full identity is reachable from the claim
-        through claim_evidence -> test_runs -> test_run_identity; what
-        belongs on the claim is the part a reader needs to tell two
-        claims apart without a join.
+        "The part a reader needs to tell two claims apart" has always
+        been this method's stated job. It used to return rather more
+        than that — tree_path, tree_kind, env_digest, branch, session_id
+        and resolution — which was harmless while `inputs_json` carried
+        no identity: migration 116 keyed claims on
+        (project, commit, statement) and `assert_claim` overwrote inputs
+        on every re-assertion, so whatever was in here was decoration.
+
+        Migration 165 makes scope identity-bearing, and decoration in an
+        identity key is not harmless. `session_id` is the clearest case:
+        it is provenance of one observation, not a condition of the
+        proposition, so leaving it here would mint a NEW claim for every
+        session that ever runs the suite — thousands of claims asserting
+        the same thing, which is a worse failure than the collapse 165
+        removed.
+
+        So what remains is what genuinely individuates the proposition
+        and is not already spelled out in the statement: the full tree
+        digest (the statement carries only its first 12 chars, and host
+        in full). Everything dropped stays recoverable — and stays
+        per-run rather than per-claim, which is the more accurate
+        place for it — through claim_evidence -> test_runs ->
+        test_run_identity, exactly the join this docstring already
+        pointed at.
+
+        `env_digest` in particular is deliberately NOT scope. A changed
+        environment is a re-observation of the same proposition, with
+        both environments recoverable from the two evidence rows; that
+        is the decision EXECUTION_IDENTITY.md made and
+        test_two_runs_differing_only_in_environment_keep_both_records
+        pins. `resolution` is not scope either: how well the tree was
+        verified qualifies the WARRANT, and it is already stated there
+        in `warrant_gloss`.
         """
-        return {
-            "tree_path": self.tree_path,
-            "tree_kind": self.tree_kind,
-            "tree_digest": self.tree_digest,
-            "env_digest": self.env_digest,
-            "branch": self.branch_name,
-            "session_id": self.session_id,
-            "resolution": self.resolution,
-        }
+        return {"tree_digest": self.tree_digest}
 
     def describe(self) -> str:
         """One line, for the runner's stdout and for `--identity`."""

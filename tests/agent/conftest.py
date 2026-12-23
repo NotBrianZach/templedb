@@ -37,6 +37,7 @@ unlink on shutdown (last call)."""
 import atexit
 import os
 import shutil
+import socket
 import sys
 import sqlite3
 import tempfile
@@ -86,7 +87,8 @@ def _init_test_db():
                   '106_agent_notifications.sql',
                   '144_agent_tasks.sql',
                   '145_openrouter_provider.sql',
-                  '146_agent_tasks_provider.sql'):
+                  '146_agent_tasks_provider.sql',
+                  '164_agent_run_ownership.sql'):
         p = os.path.join(mig_dir, fname)
         if os.path.exists(p):
             with open(p) as f:
@@ -220,3 +222,47 @@ def setup_test_db():
 def teardown_test_db():
     """Kept for API compatibility. Actual cleanup happens at exit."""
     pass
+
+
+def dead_pid():
+    """A pid with no process behind it.
+
+    Searched rather than hardcoded: any constant is either inside the
+    live range on one machine or above `pid_max` on another, and both
+    make the "owner is gone" tests lie about what they proved.
+    """
+    for candidate in range(4_000_000, 4_000_200):
+        if not os.path.exists(f"/proc/{candidate}"):
+            return candidate
+    raise RuntimeError("no free pid found to stand in for a dead owner")
+
+
+def orphan_run(run_id):
+    """Rewrite RUN_ID's owner to a process that is definitively gone.
+
+    Recovery asks whether a run's owner is alive (migration 164), so a
+    test that means "the process died" has to say which process and make
+    it dead. `store.create_run` stamps the live test process, which is
+    correctly NOT recoverable — without this helper a recovery test
+    would assert the old, buggy reading in which every running run looks
+    orphaned.
+
+    Writes through a direct connection rather than `store`, because
+    there is deliberately no public API for disowning a run: nothing in
+    production should ever hand a live run to a dead owner.
+    """
+    conn = sqlite3.connect(_test_db_path)
+    try:
+        conn.execute(
+            "UPDATE agent_runs SET owner_host = ?, owner_pid = ?, "
+            "owner_pid_start = ? WHERE id = ?",
+            (socket.gethostname(), dead_pid(), "1", run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        import db_utils as _du
+        _du.close_connection()
+    except ImportError:
+        pass

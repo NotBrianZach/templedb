@@ -1,10 +1,18 @@
-"""Tests for crash recovery."""
+"""Tests for crash recovery.
+
+Recovery turns on whether a run's OWNER is gone, not on whether the run
+looks busy (migration 164). `store.create_run` stamps the calling
+process as owner, so a run created by a live test process is — correctly
+— not recoverable. Tests that mean "the process died" now say so, via
+`orphan_run`, rather than relying on the old ambiguity where every
+running run read as orphaned.
+"""
 import os
 import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'src'))
-from tests.agent.conftest import setup_test_db, teardown_test_db
+from tests.agent.conftest import setup_test_db, teardown_test_db, orphan_run
 
 
 class TestRecovery(unittest.TestCase):
@@ -22,6 +30,7 @@ class TestRecovery(unittest.TestCase):
         from agent.service import AgentService
         session = store.create_session('fake')
         run = store.create_run(session['id'])
+        orphan_run(run['id'])
         store.update_session_status(session['id'], 'running')
         service = AgentService()
         recovered = service.recover()
@@ -30,10 +39,12 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(updated_run['status'], 'interrupted')
 
     def test_open_running_session_recovers(self):
+        """Opening a session whose owner is gone still recovers it."""
         from agent import store
         from agent.service import AgentService
         session = store.create_session('fake')
-        store.create_run(session['id'])
+        run = store.create_run(session['id'])
+        orphan_run(run['id'])
         store.update_session_status(session['id'], 'running')
         service = AgentService()
         opened = service.open_session(session['id'])
@@ -56,7 +67,8 @@ class TestRecovery(unittest.TestCase):
         session = store.create_session('fake')
         store.add_message(session['id'], 'user', 'hello')
         store.add_message(session['id'], 'assistant', 'partial...')
-        store.create_run(session['id'])
+        run = store.create_run(session['id'])
+        orphan_run(run['id'])
         store.update_session_status(session['id'], 'running')
         service = AgentService()
         service.recover()
