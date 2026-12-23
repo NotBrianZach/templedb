@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from logger import get_logger
 from repositories import VCSRepository, FileRepository, ProjectRepository
 from importer.content import ContentStore, FileContent
+from importer.scanner import (
+    classify_path, GENERIC_TEXT_TYPE, GENERIC_BINARY_TYPE)
 
 logger = get_logger(__name__)
 
@@ -91,8 +93,18 @@ class GitHistoryImporter:
             'branches_imported': 0,
             'tags_imported': 0,
             'files_versioned': 0,
+            'files_failed': 0,
             'errors': 0
         }
+
+        # Per-file outcomes, accumulated by _import_commit. Instance state
+        # rather than a return value because _import_commit already returns
+        # nothing to three callers' worth of existing code, and a per-file
+        # failure must not look like a per-commit one: `errors` counts
+        # commits that died outright, and conflating the two is what let a
+        # run drop most of a project and still print a zero error count.
+        self._files_versioned = 0
+        self._file_failures: List[Tuple[str, str, str]] = []
 
         try:
             # Get all refs (branches and tags)
@@ -140,12 +152,33 @@ class GitHistoryImporter:
                         logger.error(f"Failed to import ref {ref.name}: {e}")
                         stats['errors'] += 1
 
+            stats['files_versioned'] = self._files_versioned
+            stats['files_failed'] = len(self._file_failures)
+
             logger.info("Git history import complete")
             logger.info(f"  Commits: {stats['commits_imported']}")
             logger.info(f"  Branches: {stats['branches_imported']}")
             logger.info(f"  Tags: {stats['tags_imported']}")
+            logger.info(f"  Files versioned: {stats['files_versioned']}")
             if stats['errors'] > 0:
                 logger.warning(f"  Errors: {stats['errors']}")
+
+            # Name the dropped paths rather than only counting them. A
+            # count alone sends the reader back through the log to find
+            # out what is missing, and the log line for each is a warning
+            # among thousands of info lines.
+            if stats['files_failed']:
+                logger.error(
+                    f"  Files FAILED: {stats['files_failed']} — these paths "
+                    f"are absent or contentless in the database")
+                shown = self._file_failures[:20]
+                for commit_hash, file_path, message in shown:
+                    logger.error(
+                        f"    {file_path} at {commit_hash[:8]}: {message}")
+                if len(self._file_failures) > len(shown):
+                    logger.error(
+                        f"    ... and {len(self._file_failures) - len(shown)} "
+                        f"more")
 
             return stats
 
@@ -280,7 +313,17 @@ class GitHistoryImporter:
         """Get list of files changed in commit"""
         try:
             output = subprocess.check_output(
-                ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', commit_hash],
+                # `--root` is required, not cosmetic. Without it
+                # diff-tree emits NOTHING for a root commit, because
+                # there is no parent to diff against — so the initial
+                # commit of every repository imported zero file
+                # versions, which for most projects is where the bulk
+                # of the tree first appears. Measured on a two-commit
+                # fixture: the root commit holds 14 files and
+                # diff-tree reported 0; with --root it reports 14, and
+                # non-root commits are byte-identical either way.
+                ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r',
+                 '--root', commit_hash],
                 cwd=self.git_repo_path,
                 text=True
             ).strip()
@@ -348,12 +391,25 @@ class GitHistoryImporter:
                 commit=False
             )
 
-        # Import file versions at this commit
+        # Import file versions at this commit.
+        #
+        # A failure here is per-FILE and must be counted as such. This
+        # handler used to log a warning and nothing else: `stats['errors']`
+        # is incremented only by the per-commit handler in
+        # import_full_history, so a run that lost every file in a commit
+        # still counted that commit as imported and finished with
+        # "Errors: 0". `vcs import-history oeisgame` printed exactly that
+        # on 2026-12-23 while dropping ~20 paths, which is why the damage
+        # was found by reading the database rather than by the tool.
         for file_path in commit.files_changed:
             try:
                 self._import_file_version(commit_id, commit.hash, file_path)
+                self._files_versioned += 1
             except Exception as e:
-                logger.warning(f"Could not import {file_path} at {commit.hash[:8]}: {e}")
+                self._file_failures.append(
+                    (commit.hash, file_path, str(e)))
+                logger.warning(
+                    f"Could not import {file_path} at {commit.hash[:8]}: {e}")
 
     def _import_file_version(self, commit_id: int, commit_hash: str, file_path: str):
         """Import a file version at a specific commit"""
@@ -396,7 +452,8 @@ class GitHistoryImporter:
                 # Create file record
                 file_name = Path(file_path).name
                 component_name = Path(file_path).stem
-                file_type_id = self._get_file_type_id(file_path)
+                file_type_id = self._get_file_type_id(
+                    file_path, is_binary=file_content.content_type == 'binary')
 
                 file_id = self.file_repo.execute("""
                     INSERT INTO project_files
@@ -404,7 +461,13 @@ class GitHistoryImporter:
                     VALUES (?, ?, ?, ?, ?)
                 """, (self.project_id, file_path, file_name, file_type_id, component_name), commit=False)
             else:
-                file_id = file_record['file_id']
+                # `get_file_by_path` projects `pf.id`, not `pf.id AS
+                # file_id`, so this raised KeyError('file_id') for every
+                # path that ALREADY had a row — i.e. every file in a
+                # project that was imported before its history was. The
+                # per-file handler then logged it as a warning and the run
+                # still reported success.
+                file_id = file_record['id']
 
             # Store content blob (deduplication via INSERT OR IGNORE)
             if file_content.content_type == 'text':
@@ -447,7 +510,10 @@ class GitHistoryImporter:
             # File was deleted at this commit
             file_record = self.file_repo.get_by_path(self.project_id, file_path)
             if file_record:
-                file_id = file_record['file_id']
+                # Same wrong key as the create path above; here it meant a
+                # deletion never got recorded, which is half of why
+                # long-dead paths came back as active rows.
+                file_id = file_record['id']
                 self.vcs_repo.record_file_change(
                     commit_id=commit_id,
                     file_id=file_id,
@@ -512,23 +578,58 @@ class GitHistoryImporter:
                 VALUES (?, ?, ?)
             """, (self.project_id, tag_name, commit['id']), commit=False)
 
-    def _get_file_type_id(self, file_path: str) -> Optional[int]:
-        """Get file type ID for a file path"""
-        extension = Path(file_path).suffix.lstrip('.')
+    def _get_file_type_id(self, file_path: str, is_binary: bool = False) -> int:
+        """Resolve a file type id for a path. Never returns None.
 
-        extension_map = {
-            'py': 'python',
-            'js': 'javascript',
-            'ts': 'typescript',
-            'sql': 'sql',
-            'md': 'markdown',
-            'txt': 'text',
-            'json': 'json',
-            'yaml': 'yaml',
-            'yml': 'yaml',
-        }
+        `project_files.file_type_id` is `INTEGER NOT NULL` with no default,
+        so a None here is not a soft "unknown" — it is an aborted INSERT.
+        This function used to carry its own nine-entry extension map and
+        fall back to the literal type name 'unknown', and BOTH halves of
+        that were broken against the live `file_types` table:
 
-        type_name = extension_map.get(extension, 'unknown')
+          - there is no 'unknown' row, so every unmapped extension
+            (.cjs, .mjs, .gd, .png, .html, .sh, .toml, ...) resolved to
+            None;
+          - and five of the nine mapped names do not exist either —
+            'sql', 'text', 'json' and 'yaml' are spelled `sql_file`,
+            `text_file`, `config_json` and `config_yaml`.
 
-        file_type = self.file_repo.query_one("SELECT id FROM file_types WHERE type_name = ?", (type_name,))
-        return file_type['id'] if file_type else None
+        So only .py/.js/.ts/.md could ever import, and everything else
+        raised `NOT NULL constraint failed: project_files.file_type_id`
+        part-way through a history import — leaving the project half
+        written, with contentless rows for paths whose blob insert never
+        ran. That is what `vcs import-history oeisgame --branch main` did
+        on 2026-12-23.
+
+        This is the third instance of one mistake, so it forwards rather
+        than re-deriving. `scanner.classify_path` is "the single
+        classifier" by its own docstring, which already records the second
+        instance: commit.py carried a smaller map and fell back to
+        `file_types LIMIT 1`, "which is why every `.rs` file in
+        templedb-rust is recorded as `api_route`". A private map here
+        would be the same bug a third time.
+
+        Unrecognised falls back to the generic text/binary types for the
+        reason scan_directory gives: git tracking a path means the user
+        has already declared it part of the project, so "I don't
+        recognise this" must not become "this isn't part of the project".
+        Every path reaching this function came out of `git show`, so that
+        authority always holds here — unlike the scanner, this function
+        has no skip branch.
+        """
+        type_name = classify_path(file_path) or (
+            GENERIC_BINARY_TYPE if is_binary else GENERIC_TEXT_TYPE)
+
+        row = self.file_repo.query_one(
+            "SELECT id FROM file_types WHERE type_name = ?", (type_name,))
+        if row:
+            return row['id']
+
+        # classify_path returned a name the table does not have, or the
+        # generic fallbacks are themselves missing. Raise rather than
+        # return None: the caller's INSERT would fail on the NOT NULL
+        # anyway, and it would fail without naming the path or the type
+        # that could not be resolved.
+        raise RuntimeError(
+            f"no file_types row for {type_name!r} (path {file_path!r}); "
+            f"file_types is incomplete — check migrations applied")

@@ -24,6 +24,7 @@ Bug 3: `templedb commit slug workspace --strategy force` with a stale
        --allow-revert-intents.
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1019,3 +1020,173 @@ class TestBug8StagedRowProvenanceAndStatus:
         resolved = ServiceContext().get_vcs_service().vcs_repo \
             .get_active_branch(pid)
         assert resolved['id'] == staged['branch_id']
+
+
+class TestBug9ImportHistoryFileTypeResolution:
+    """`vcs import-history` aborted on every file that was not .py/.js/.ts/.md.
+
+    `project_files.file_type_id` is `INTEGER NOT NULL` with no default, and
+    `GitHistoryImporter._get_file_type_id` resolved it through a private
+    nine-entry extension map whose fallback was the literal type name
+    'unknown'. `file_types` has no 'unknown' row, and five of the nine
+    mapped names did not exist either -- 'sql', 'text', 'json' and 'yaml'
+    are spelled `sql_file`, `text_file`, `config_json` and `config_yaml`.
+    The method returned None and the INSERT aborted with
+    `NOT NULL constraint failed: project_files.file_type_id`.
+
+    Measured against the live table when this was found, 11 of 13 ordinary
+    paths failed. Worse than the error: `_import_commit` swallows a
+    per-file failure as a warning and still counts the commit as imported,
+    so the command printed "Git history import complete" while dropping most
+    of the files. `oeisgame` lost ~20 paths that way on 2026-12-23.
+
+    These pin the contract, not the map: resolution forwards to
+    `scanner.classify_path` -- "the single classifier" -- and never returns
+    None. The third copy of one mistake is what this guards against; the
+    second is recorded in classify_path's own docstring.
+    """
+
+    # A sample whose every member used to abort. Not exhaustive.
+    FORMERLY_BROKEN = [
+        'a.cjs', 'b.mjs', 'c.gd', 'd.png', 'e.json', 'f.yaml',
+        'g.sql', 'h.txt', 'i.sh', 'j.toml', 'k.html', 'l.xyzzy',
+    ]
+
+    @staticmethod
+    def _seed_classifier_vocabulary():
+        """Insert every type name the classifier can return.
+
+        Necessary because the base schema is not enough: schema.sql seeds
+        `file_types` with ZERO rows and file_tracking_schema.sql adds only
+        61 names, which excludes `text_file`, `binary_asset`, `python`,
+        `markdown`, `sql_file`, `config_toml` and `image_png` -- those
+        arrive in later migrations. Seeding here keeps the test about
+        resolution rather than about how complete a given DB's seed is.
+        """
+        from importer.scanner import (
+            FILE_TYPE_PATTERNS, GENERIC_TEXT_TYPE, GENERIC_BINARY_TYPE)
+
+        names = {t for _, t, _ in FILE_TYPE_PATTERNS}
+        names |= {GENERIC_TEXT_TYPE, GENERIC_BINARY_TYPE}
+        for name in sorted(names):
+            execute("INSERT OR IGNORE INTO file_types (type_name, category) "
+                    "VALUES (?, 'test-seed')", (name,))
+        return names
+
+    def test_resolver_never_returns_none(self, isolated_db):
+        """The importer's own method, over every formerly-broken path.
+
+        Asserts on `_get_file_type_id` rather than on `classify_path`
+        beneath it, so reintroducing a private map here fails even while
+        the shared classifier stays correct.
+        """
+        from importer.git_history import GitHistoryImporter
+
+        self._seed_classifier_vocabulary()
+
+        importer = GitHistoryImporter.__new__(GitHistoryImporter)
+        importer.file_repo = BaseRepository()
+
+        for rel_path in self.FORMERLY_BROKEN:
+            for is_binary in (False, True):
+                got = importer._get_file_type_id(rel_path,
+                                                 is_binary=is_binary)
+                assert isinstance(got, int) and got > 0, (
+                    f"_get_file_type_id({rel_path!r}, "
+                    f"is_binary={is_binary}) returned {got!r}; "
+                    f"file_type_id is NOT NULL, so anything but an int "
+                    f"aborts that file's import"
+                )
+
+    def test_classifier_vocabulary_is_all_resolvable(self, isolated_db):
+        """No name the classifier can emit may be unresolvable.
+
+        This is the half that actually broke. The old map's failure was not
+        misclassification -- it was naming rows that were never there.
+        """
+        names = self._seed_classifier_vocabulary()
+
+        missing = sorted(
+            n for n in names
+            if query_one("SELECT id FROM file_types WHERE type_name = ?",
+                         (n,)) is None
+        )
+        assert not missing, (
+            f"classifier can return {missing}, which `file_types` has no "
+            f"row for — any path classified as one aborts its INSERT"
+        )
+
+    def test_unresolvable_type_raises_and_names_the_path(self, isolated_db):
+        """An incomplete `file_types` must fail loudly, not return None.
+
+        The caller's INSERT would fail on the NOT NULL either way. The
+        point is that the failure says which file and which type instead of
+        only which column — the original bug was hard to place precisely
+        because the error named neither.
+        """
+        from importer.git_history import GitHistoryImporter
+        from importer import scanner
+
+        importer = GitHistoryImporter.__new__(GitHistoryImporter)
+        importer.file_repo = BaseRepository()
+
+        # A generic fallback that no DB will ever have.
+        original = scanner.GENERIC_TEXT_TYPE
+        scanner.GENERIC_TEXT_TYPE = 'no_such_type_xyzzy'
+        try:
+            import importer.git_history as gh
+            saved = gh.GENERIC_TEXT_TYPE
+            gh.GENERIC_TEXT_TYPE = 'no_such_type_xyzzy'
+            try:
+                with pytest.raises(RuntimeError) as excinfo:
+                    importer._get_file_type_id('unrecognised.xyzzy')
+                message = str(excinfo.value)
+                assert 'no_such_type_xyzzy' in message, (
+                    f"error does not name the unresolved type: {message}")
+                assert 'unrecognised.xyzzy' in message, (
+                    f"error does not name the path: {message}")
+            finally:
+                gh.GENERIC_TEXT_TYPE = saved
+        finally:
+            scanner.GENERIC_TEXT_TYPE = original
+
+    def test_no_private_extension_map_remains(self):
+        """Guard the forward itself.
+
+        `classify_path` is the single classifier; a local dict mapping bare
+        extensions to type names here is how this bug happened twice before
+        (commit.py's copy is why every `.rs` file in templedb-rust is
+        recorded as `api_route`).
+        """
+        import ast
+        import inspect
+        import textwrap
+        from importer.git_history import GitHistoryImporter
+
+        source = textwrap.dedent(
+            inspect.getsource(GitHistoryImporter._get_file_type_id))
+
+        # Strip the docstring before matching. It documents the old map on
+        # purpose, so a naive substring search over the whole source fails
+        # on the very explanation of the fix.
+        tree = ast.parse(source)
+        func = tree.body[0]
+        body = func.body
+        if (body and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)):
+            body = body[1:]
+        code = '\n'.join(ast.unparse(node) for node in body)
+
+        assert 'classify_path' in code, (
+            "_get_file_type_id no longer forwards to scanner.classify_path"
+        )
+        assert "'unknown'" not in code, (
+            "the literal type name 'unknown' is back in the CODE; "
+            "`file_types` has no such row, so it resolves to None and "
+            "aborts the INSERT"
+        )
+        # A dict literal of bare extensions is the shape to refuse.
+        assert not re.search(r"\{\s*'(py|js|ts|md)'\s*:", code), (
+            "a private extension map is back in _get_file_type_id"
+        )

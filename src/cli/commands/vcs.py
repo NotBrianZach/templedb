@@ -3176,13 +3176,38 @@ class VCSCommands(Command):
             importer = GitHistoryImporter(args.project, str(repo_path))
             stats = importer.import_full_history(branch=args.branch)
 
-            print(f"\n✅ Git history import complete!")
+            # Banner reflects the outcome. It used to be an unconditional
+            # ✅ printed before the counters were even read.
+            if stats.get('files_failed') or stats['errors']:
+                print(f"\n⚠️  Git history import INCOMPLETE")
+            else:
+                print(f"\n✅ Git history import complete!")
             print(f"   Commits imported: {stats['commits_imported']}")
             print(f"   Branches imported: {stats['branches_imported']}")
             print(f"   Tags imported: {stats['tags_imported']}")
+            print(f"   Files versioned: {stats.get('files_versioned', 0)}")
 
             if stats['errors'] > 0:
                 print(f"   ⚠️  Errors: {stats['errors']}")
+
+            # A per-file loss is a partial import, and it used to exit 0
+            # with a ✅ banner. `vcs import-history oeisgame` reported
+            # success on 2026-12-23 having dropped ~20 paths, so the
+            # damage was found by reading the database instead. Anything
+            # that leaves the project a subset of git is a failure, even
+            # when every commit row was written.
+            files_failed = stats.get('files_failed', 0)
+            if files_failed:
+                print(f"   ✗ Files FAILED: {files_failed} — the project is "
+                      f"NOT a faithful copy of git", file=sys.stderr)
+                print(f"     Paths are listed above; they are absent or "
+                      f"contentless in the database.", file=sys.stderr)
+                print(f"     Re-run after fixing the cause; import is "
+                      f"idempotent per (commit, path).", file=sys.stderr)
+                return 1
+
+            if stats['errors'] > 0:
+                return 1
 
             return 0
 
