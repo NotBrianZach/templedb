@@ -277,3 +277,103 @@ class TestImpactRefSeeding:
             depth=1, limit=3, max_nodes=50, layer=None, no_bridges=True,
             json=False))
         assert rc == 1
+
+
+class TestBareRefListsWhatExists:
+    """`why`/`inspect` with no ref list references instead of exiting.
+
+    argparse rejects a missing positional before any command body runs,
+    so the bare form could only print "the following arguments are
+    required: ref" -- which names the gap without helping close it, and
+    `--help` then answers with the reference GRAMMAR when the question
+    is which references exist. `ref` is nargs='?' so the listing can
+    run at all; these pin that it keeps running.
+    """
+
+    def test_why_with_only_a_project_lists_that_project(self, seeded_file,
+                                                        knowledge, capsys):
+        slug = seeded_file['slug']
+        rc = knowledge.why(Namespace(ref=None, project=slug,
+                                     depth=2, limit=5))
+        assert rc == 2, "no reference is still a usage failure"
+        out = capsys.readouterr().out
+        assert f'In project {slug}' in out
+        # The File it seeded must be offered, by its prefix.
+        assert 'file:' in out
+        assert 'Reference forms:' in out
+
+    def test_inspect_shares_the_listing_and_names_itself(self, seeded_file,
+                                                         knowledge, capsys):
+        """Both commands use one helper; it must not hardcode 'why'."""
+        rc = knowledge.inspect(Namespace(
+            ref=None, project=seeded_file['slug'], kind=None, trace=False,
+            depth=2, limit=5, json=False))
+        assert rc == 2
+        out = capsys.readouterr().out
+        assert 'templedb inspect <ref>' in out
+        assert 'templedb why <ref>' not in out
+
+    def test_samples_are_real_refs_not_placeholders(self, seeded_file,
+                                                    knowledge, capsys):
+        """A `<id>` placeholder would be wrong for half these kinds.
+
+        Only references.NUMERIC_KINDS are row ids, so `machine:<id>`
+        and `finding:<id>` would both be false. The listing shows a real
+        external_ref instead, which cannot be wrong about its own shape.
+        """
+        knowledge.why(Namespace(ref=None, project=seeded_file['slug'],
+                                depth=2, limit=5))
+        out = capsys.readouterr().out
+        assert '<id>' not in out, (
+            "listing advertises a placeholder id; only NUMERIC_KINDS are "
+            "row ids, so this is wrong for machine:/finding:/report:"
+        )
+
+    def test_a_listed_file_sample_actually_resolves(self, seeded_file,
+                                                    knowledge, capsys):
+        """The point of listing: what it prints must work when pasted."""
+        slug = seeded_file['slug']
+        knowledge.why(Namespace(ref=None, project=slug, depth=2, limit=5))
+        out = capsys.readouterr().out
+
+        # Lines are '<count>  <prefix>:<ref>', so take the last token.
+        sample = None
+        for line in out.splitlines():
+            parts = line.split()
+            if parts and parts[-1].startswith('file:'):
+                sample = parts[-1]
+                break
+        assert sample, f"no file: sample offered in:\n{out}"
+
+        rc = knowledge.why(Namespace(ref=sample, project=slug,
+                                     depth=2, limit=5))
+        assert rc == 0, f"listing offered {sample!r} but it does not resolve"
+        assert 'nothing known about' not in capsys.readouterr().out
+
+    def test_no_project_says_how_to_get_one(self, bootstrap_schema,
+                                            knowledge, capsys, monkeypatch):
+        """Without -p the project-scoped kinds cannot be listed at all.
+
+        Must say so rather than printing an empty section, and must
+        still offer the globally-keyed kinds -- those need no project.
+        """
+        monkeypatch.chdir(os.path.dirname(os.path.abspath(__file__)))
+        rc = knowledge.why(Namespace(ref=None, project=None,
+                                     depth=2, limit=5))
+        assert rc == 2
+        out = capsys.readouterr().out
+        assert '-p <slug>' in out
+        assert 'In project' not in out
+
+    def test_empty_string_ref_is_treated_as_absent(self, seeded_file,
+                                                   knowledge, capsys):
+        """`-p x ''` must not fall through to the resolver.
+
+        references.parse returns an incomplete ref for '', so the
+        resolver would report "nothing known about ''" -- technically
+        true and useless. The listing is the better answer.
+        """
+        rc = knowledge.why(Namespace(ref='', project=seeded_file['slug'],
+                                     depth=2, limit=5))
+        assert rc == 2
+        assert 'no reference given' in capsys.readouterr().out

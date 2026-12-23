@@ -105,10 +105,119 @@ class KnowledgeCommands(Command):
                   f"from the project root.\n")
         return got
 
+    # ---- no reference given ----------------------------------------
+
+    @staticmethod
+    def _sample_ref(kind, project):
+        """One real, paste-ready external_ref for a kind.
+
+        A real sample rather than a `<id>` placeholder because the
+        placeholder is wrong for half these kinds: only
+        `references.NUMERIC_KINDS` are row ids, so `machine:<id>` and
+        `finding:<id>` would both be lies. Showing what is actually in
+        the column cannot be wrong about its own shape.
+
+        Prefers a ref with something after the last ':' — Symbol refs
+        are '<slug>:<file>:<name>' and the alphabetically-first one
+        usually has an empty name, which reads as a formatting bug
+        rather than as a symbol.
+        """
+        from db_utils import query_one
+        where, params = "kind = ?", [kind]
+        if project and kind in refs.PROJECT_SCOPED_KINDS:
+            where += " AND external_ref LIKE ? || '/%'"
+            params.append(project)
+        elif project:
+            where += " AND external_ref LIKE ? || ':%'"
+            params.append(project)
+        row = query_one(
+            f"SELECT external_ref FROM entities WHERE {where} "
+            f"AND external_ref NOT LIKE '%:' "
+            f"ORDER BY length(external_ref) LIMIT 1", tuple(params))
+        if not row:
+            row = query_one(
+                f"SELECT external_ref FROM entities WHERE {where} "
+                f"ORDER BY length(external_ref) LIMIT 1", tuple(params))
+        return row['external_ref'] if row else '<ref>'
+
+    def _list_refs(self, args, command):
+        """Show what can actually be referenced, instead of a usage error.
+
+        `ref` is `nargs='?'` purely so this can run. argparse rejects a
+        missing positional before any command body executes, so the bare
+        form could only ever print "the following arguments are
+        required: ref" — which names the gap without helping close it,
+        and `--help` then answers with the reference GRAMMAR while the
+        question is which references exist.
+
+        Counts come from the graph rather than from a fixed list, so
+        this cannot drift into advertising kinds that were never
+        ingested. A kind nobody has ingested is exactly the one a reader
+        would otherwise waste a command discovering.
+        """
+        from db_utils import query_all
+
+        project = _project_default(args)
+
+        print(f"\n  templedb {command} <ref>  — no reference given.\n")
+
+        if project:
+            # File and Commit are the project-scoped kinds, keyed
+            # '<slug>/<rest>'; everything else is globally keyed, so a
+            # slug filter would match nothing rather than narrowing.
+            rows = query_all(
+                """SELECT kind, COUNT(*) AS n, MIN(external_ref) AS sample
+                     FROM entities
+                    WHERE external_ref LIKE ? || '/%'
+                       OR external_ref LIKE ? || ':%'
+                 GROUP BY kind ORDER BY n DESC""",
+                (project, project))
+            if rows:
+                print(f"  In project {project}:")
+                for r in rows:
+                    prefix = refs.KIND_TO_PREFIX.get(r['kind'], r['kind'])
+                    sample = self._sample_ref(r['kind'], project)
+                    # Strip the slug the ref language re-adds from -p, so
+                    # the example is paste-ready rather than illustrative.
+                    if sample and r['kind'] in refs.PROJECT_SCOPED_KINDS:
+                        sample = sample[len(project) + 1:]
+                    print(f"    {r['n']:>6}  {prefix}:{sample}")
+                print()
+            else:
+                print(f"  Project {project} has no entities in the graph "
+                      f"yet — try `templedb ingest all`.\n")
+        else:
+            print(f"  No project scope. `-p <slug>` or run from a project "
+                  f"root to list a project's files and commits.\n")
+
+        # The globally-keyed kinds, which no -p narrows. Only those with
+        # rows: an empty kind is a dead end dressed as an option.
+        globals_ = query_all(
+            """SELECT kind, COUNT(*) AS n FROM entities
+                WHERE kind IN ('Claim','Machine','Report','EditIntent',
+                               'Decision','TestRun','AgentFinding')
+             GROUP BY kind HAVING n > 0 ORDER BY n DESC""")
+        if globals_:
+            print(f"  Not project-scoped (no -p needed):")
+            for r in globals_:
+                prefix = refs.KIND_TO_PREFIX.get(r['kind'], r['kind'])
+                sample = self._sample_ref(r['kind'], None)
+                print(f"    {r['n']:>6}  {prefix}:{sample}")
+            print()
+
+        print(f"  Reference forms: file:src/logger.py  symbol:AgentService  "
+              f"claim:2604")
+        print(f"                   machine:zMothership2  commit:HEAD  "
+              f"Kind/slug/path")
+        print(f"  Every prefix: {', '.join(sorted(refs.PREFIX_TO_KIND))}\n")
+        return 2
+
     # ---- inspect ----------------------------------------------------
 
     def inspect(self, args):
         """What do we know about this?"""
+        if not getattr(args, 'ref', None):
+            return self._list_refs(args, 'inspect')
         got = self._resolve(args, default_kind=getattr(args, 'kind', None))
         if not got.ok:
             return 2
@@ -147,6 +256,8 @@ class KnowledgeCommands(Command):
         answer and the only one that reads engineering conclusions
         rather than graph topology.
         """
+        if not getattr(args, 'ref', None):
+            return self._list_refs(args, 'why')
         got = self._resolve(args)
         if not got.ok:
             return 2
@@ -303,11 +414,14 @@ def register(cli):
     ins = cli.register_command(
         'inspect', None,
         help_text='What do we know about this? (any entity reference)')
+    # nargs='?' so the bare form reaches the command and can list what
+    # exists. argparse would otherwise exit on the missing positional
+    # before any code ran — see `_list_refs`.
     ins.add_argument(
-        'ref',
+        'ref', nargs='?',
         help='file:src/x.py | symbol:Foo | claim:2604 | machine:host | '
              'commit:HEAD | Kind/slug/path. A bare path needs -p or a '
-             'project cwd.')
+             'project cwd. Omit to list what can be referenced.')
     ins.add_argument('-p', '--project', help='Project scope for bare refs')
     ins.add_argument('--kind', help='Assume this entity kind for a bare ref')
     ins.add_argument('--trace', action='store_true',
@@ -321,10 +435,11 @@ def register(cli):
         'why', None,
         help_text='Why is this the way it is? (claims, then provenance)')
     why.add_argument(
-        'ref',
+        'ref', nargs='?',
         help='Same reference language as `inspect`. Claims, commits, '
              'machines, reports and intents route to their provenance '
-             'workflow; everything else reports promoted claims.')
+             'workflow; everything else reports promoted claims. Omit to '
+             'list what can be referenced.')
     why.add_argument('-p', '--project', help='Project scope for bare refs')
     why.add_argument('--depth', default=3)
     why.add_argument('--limit', default=15)
