@@ -1829,6 +1829,17 @@ WantedBy=timers.target
             # a later runtime reference can upgrade an edge first seen
             # as type-only. Must stay outside: `uses` above is per
             # occurrence and depends on `occ`.
+            # A file with no module syntax cannot import anything, so
+            # every inferred edge FROM it is wrong. Checked once per
+            # document rather than per target. See
+            # `_scip_file_is_module`.
+            if import_targets and not self._scip_file_is_module(file_id):
+                logger.debug(
+                    "scip: %s has no module syntax; dropping %d inferred "
+                    "imports edge(s) — script-scope references are not "
+                    "imports", doc.get('relative_path'), len(import_targets))
+                import_targets = {}
+
             for target_file_id, is_runtime in import_targets.items():
                 attrs = None if is_runtime else {'type_only': True}
                 if self._upsert_relation(
@@ -1840,12 +1851,16 @@ WantedBy=timers.target
                     (file_id, 'imports', target_file_id)
                 )
 
-        # --- 5. Prune stale scip-authority edges (defines + uses).
+        # --- 5. Prune stale scip-authority edges (defines, uses, imports).
         # Two-pass, mirrors python adapter's discipline:
         #   1. Find every Symbol we defined this run (via defines edges
         #      from processed Files).
-        #   2. Delete any defines/uses edge from a processed File or
-        #      Symbol whose (from, kind, to) tuple wasn't touched.
+        #   2. Delete any defines/uses/imports edge from a processed File
+        #      or Symbol whose (from, kind, to) tuple wasn't touched.
+        # The heading said "defines + uses" while the query below has
+        # always covered 'imports' too. That matters now: it is what
+        # makes dropping an inferred imports edge in pass 4 actually
+        # REMOVE the stale row rather than merely stop refreshing it.
         # Scoped to source_authority='scip-typescript' — cannot touch
         # python-authored edges on shared entities.
         if processed_file_ids:
@@ -8611,6 +8626,70 @@ WantedBy=timers.target
         """
         return entity_projection.upsert_relation(
             from_id, kind, to_id, authority, attributes=attributes).inserted
+
+    #: Matches the module systems a File→imports→File edge can describe.
+    #: `import`/`export` as statements (not the words inside a string or
+    #: an identifier like `important`), dynamic `import(`, CommonJS
+    #: `require(` and `module.exports`.
+    _MODULE_SYNTAX_RE = re.compile(
+        r'''(?:^|[\s;{}])(?:import\s*[({'"*]|import\s+[\w{*]|'''
+        r'''export\s*[{*=]|export\s+(?:default|const|let|var|function|'''
+        r'''class|async|type|interface|enum)\b|'''
+        r'''require\s*\(|module\.exports)''',
+        re.MULTILINE)
+
+    def _scip_file_is_module(self, file_id: int) -> bool:
+        """Can this file import at all?
+
+        The scip adapter infers File→imports→File from ANY cross-file
+        reference (see the emission site). For ES modules that is a
+        sound proxy: a cross-file reference implies an import. For a
+        file loaded by a plain `<script src>` tag it is wrong — those
+        share one global scope, so referencing a name another file
+        defined is not an import, imposes no load order, and mutual
+        reference between them is normal and harmless.
+
+        oeisgame is the case that found this. `game/{game,atlas,lens,
+        journey,engine}.js` contain zero module syntax and are loaded by
+        twelve ordered `<script src>` tags in game/index.html, with
+        game.js last because it is the entry point consuming what the
+        others define. The inferred edges nonetheless formed cycles, and
+        no_import_cycles reported up to thirteen of them. The load order
+        is explicit and acyclic; there was nothing to fix in that code,
+        and "fixing" it would have meant restructuring working files to
+        satisfy a check that mis-modelled them.
+
+        Same shape as `_scip_ref_is_runtime` directly below: the code is
+        correct and the edge is not. Gating on the SOURCE file is what
+        matters -- a file with no module syntax cannot be the importer
+        regardless of what it references.
+
+        Cached per file_id: one document can hold thousands of
+        occurrences and this would otherwise be a query per reference.
+        """
+        if not hasattr(self, '_module_syntax_cache'):
+            self._module_syntax_cache = {}
+        if file_id in self._module_syntax_cache:
+            return self._module_syntax_cache[file_id]
+
+        from db_utils import query_one
+        row = query_one(
+            """SELECT cb.content_text
+                 FROM file_contents fc
+                 JOIN content_blobs cb ON cb.hash_sha256 = fc.content_hash
+                WHERE fc.file_id = ? AND fc.is_current = 1""",
+            (file_id,))
+        text = (row or {}).get('content_text') if row else None
+        if text is None:
+            # No text to judge (binary, or content not stored). Assume a
+            # module rather than silently dropping edges: this function
+            # exists to remove edges that are demonstrably wrong, not to
+            # require proof before keeping one.
+            result = True
+        else:
+            result = bool(self._MODULE_SYNTAX_RE.search(text))
+        self._module_syntax_cache[file_id] = result
+        return result
 
     @staticmethod
     def _scip_ref_is_runtime(scip_sym: str) -> bool:
