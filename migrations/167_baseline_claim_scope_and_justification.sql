@@ -1,0 +1,99 @@
+-- Migration 167: two baseline corrections in the claims tables.
+--
+-- Both of these are the unmaintained-columns ratchet behaving exactly
+-- as designed, and neither is a data defect. They are recorded here
+-- because the ratchet only stays honest if someone answers it.
+--
+-- ---------------------------------------------------------------
+-- 1. claim_evidence.justification_id -- DROP the baseline row
+-- ---------------------------------------------------------------
+--
+-- Migration 163 accepted this column as all_null across 13,594 rows,
+-- and said in as many words what should happen next:
+--
+--     "The absence is load-bearing rather than incidental, which is
+--      why the shape is recorded: the first real justification row --
+--      a writer that means something more specific than the default --
+--      then resurfaces the column through
+--      baseline_rows_still_describe_reality instead of passing
+--      unremarked."
+--
+-- That is what happened. claim_justifications is no longer empty: row
+-- 1, label 'measured-against-live-db', was written 2026-12-23 00:42:30
+-- against claim 3019 -- the "ast_build_service.py:215 claim path
+-- appears dead" observation that migration 165 then cites as its own
+-- evidence. So the first justification in this database was produced
+-- by the investigation that led to 165, and claim_evidence row 15294
+-- now points at it.
+--
+-- The baseline row is therefore false: the shape is no longer
+-- all_null, and leaving it would suppress a column that is now
+-- maintained. Drop rather than re-shape it.
+--
+-- Dropping does NOT trade this red for a no_new_unmaintained_columns
+-- red, which is the obvious worry given COUNT(DISTINCT) ignores NULLs.
+-- One non-null of 13,594 is the 'sparse' shape, and that check
+-- deliberately declines to report it --
+-- _check_no_new_unmaintained_columns classifies only
+--
+--     ndistinct == 0                  -> all_null
+--     ndistinct == 1 AND nonnull == n -> constant
+--
+-- and falls through to `continue` otherwise. Here ndistinct is 1 but
+-- nonnull is 1 against n of 13,594, so the column is simply no longer
+-- this invariant's business. Its docstring names this case directly
+-- ("edit_intents.cancelled_at (1 of 780 set) ... and both are
+-- correct"). Once a second justification lands the column varies
+-- outright and stays out on the same rule.
+--
+-- ---------------------------------------------------------------
+-- 2. claims.scope_hash -- ADD a baseline row (constant), 3,041 rows
+-- ---------------------------------------------------------------
+--
+-- Constant '' by explicit design, decided two migrations ago. 165
+-- added the column to put the whole of a claim's scope
+--
+--     sigma(c) = <project, commit, host, inputs>
+--
+-- into one UNIQUE constraint, and chose an empty-string sentinel over
+-- NULL precisely so the value would be uniform across existing rows:
+--
+--     "The empty-string sentinel is chosen so that every existing row
+--      -- all of which are host-independent and input-free --
+--      backfills to exactly what the service will compute for the same
+--      scope tomorrow. Doctor's hourly upsert therefore keeps matching
+--      its own 2,897 rows across this migration, with no backfill of
+--      hashes and no rewrite."
+--
+-- So '' on every row is not a column nothing maintains. It is
+-- claims_service._scope_hash returning its documented value for the
+-- only scope any claim has ever had: no host, no inputs. The column is
+-- written on every insert and read by the upsert's ON CONFLICT target,
+-- which is the opposite of unmaintained -- a reader draws a correct
+-- conclusion from it today.
+--
+-- It is also self-clearing in the direction that matters. 165 notes
+-- that ast_build_service.py:215 is the one caller that supplies
+-- host_name and inputs and has never successfully written a claim, and
+-- that repairing it is "a one-line repair away". The day that path
+-- works, scope_hash starts carrying real digests, COUNT(DISTINCT) goes
+-- above 1, and no_new_unmaintained_columns stops considering it
+-- regardless of this row. Recording 'constant' rather than deleting
+-- the reading keeps the shape check meaningful until then: if the
+-- column somehow went all_null instead, that would be a NOT NULL
+-- violation worth hearing about.
+--
+-- Note the asymmetry between the two halves of this migration. 165
+-- avoided a wide UPDATE specifically so it would not collapse
+-- claims.updated_at to one timestamp and trip the single-event
+-- abstention; this migration touches no claims rows at all, only the
+-- baseline table, so that property is preserved.
+
+DELETE FROM unmaintained_columns_baseline
+ WHERE table_name = 'claim_evidence'
+   AND column_name = 'justification_id';
+
+INSERT OR IGNORE INTO unmaintained_columns_baseline
+    (table_name, column_name, shape, row_count_at_baseline, reason)
+VALUES
+ ('claims','scope_hash','constant',3041,'constant '''' by design: migration 165 chose the empty-string sentinel so every host-independent, input-free claim backfills to what claims_service._scope_hash computes for that scope. Written on every insert and read as the upsert''s ON CONFLICT target, so it is maintained, not dead. Varies the day ast_build_service.py:215''s host+inputs claim path first writes a row.');
