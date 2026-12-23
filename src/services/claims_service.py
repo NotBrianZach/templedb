@@ -30,12 +30,11 @@ logger = get_logger(__name__)
 CLAIM_AUTHORITY = "templedb"
 
 _ready_cache: Optional[bool] = None
+_ready_cache_db: Optional[str] = None
 
 
 def _ready() -> bool:
     """True once the claims schema this module writes has landed.
-
-    Cached — the answer only changes across a restart.
 
     Checks for migration 165's `scope_hash` as well as migration 116's
     table, because the deployed build routinely runs ahead of or behind
@@ -47,9 +46,23 @@ def _ready() -> bool:
     ready" instead is the behaviour this function already defines for
     exactly that situation, and `ready()` is what callers use to tell
     "no claims recorded" apart from "migration not applied".
+
+    Cached, but keyed on the database it was computed against rather
+    than merely on the process: `db_utils.DB_PATH` is re-pointable, and
+    the agent test suite swaps it to a database with no claims tables
+    for the duration of `tests/agent/`. A process-lifetime cache
+    computed during that window answers False for everything afterwards,
+    and since this module is deliberately best-effort, the symptom is
+    claims silently not being recorded rather than an error. See
+    `finding_promotion._ready`, where the suite caught exactly that.
     """
-    global _ready_cache
-    if _ready_cache is None:
+    global _ready_cache, _ready_cache_db
+    try:
+        import db_utils
+        current = getattr(db_utils, 'DB_PATH', None)
+    except Exception:
+        current = None
+    if _ready_cache is None or current != _ready_cache_db:
         try:
             from db_utils import query_one
             table = query_one(
@@ -62,6 +75,7 @@ def _ready() -> bool:
             ) is not None
         except Exception:
             _ready_cache = False
+        _ready_cache_db = current
     return _ready_cache
 
 

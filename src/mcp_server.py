@@ -155,6 +155,10 @@ class MCPServer:
             # message when TEMPLEDB_AGENT_SESSION_ID isn't set).
             "templedb_agent_note_finding":      self.tool_agent_note_finding,
             "templedb_agent_finding_remove":    self.tool_agent_finding_remove,
+            # Promotes a finding out of working memory into the claim
+            # calculus (migration 166). The one tool here that writes
+            # outside the session's own pane.
+            "templedb_agent_finding_promote":   self.tool_agent_finding_promote,
             "templedb_agent_todo_add":          self.tool_agent_todo_add,
             "templedb_agent_todo_done":         self.tool_agent_todo_done,
             "templedb_agent_question_add":      self.tool_agent_question_add,
@@ -764,6 +768,21 @@ class MCPServer:
                         "reason": {"type": "string", "description": "Why it is going — e.g. 'fixed, the unit now has limits', 'superseded by a measurement 10x lower', 'disproved: the file was never read'. Recorded with the tool call so the retraction is auditable."}
                     },
                     "required": ["id", "reason"]
+                }
+            },
+            {
+                "name": "templedb_agent_finding_promote",
+                "description": "Promote one of your findings into a durable, scoped engineering claim that outlives this conversation. A finding says \"I noticed this\" and dies with the session; a claim says \"this holds at revision R, and here is the evidence\" and can later be re-checked, contradicted or defeated. Use it sparingly and only for conclusions worth re-examining months from now — a design decision and its assumptions, a measured invariant, a constraint someone will otherwise rediscover the hard way. Do NOT promote routine observations: promotion is a stronger speech act than noting, and a claim nobody would want re-checked is noise in a surface built for re-checking. The claim records that an AGENT observed this (warrant 'agent-observation'), so it stays distinguishable from a test run or a build, and your finding's refs are resolved against the entity graph with the resolved count recorded — a claim whose refs resolve to nothing visibly rests on your word alone. If you later retract the finding, the claim is automatically undercut rather than deleted, so withdrawing is safe and cheap.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "The finding id returned by templedb_agent_note_finding"},
+                        "project": {"type": "string", "description": "Project slug the claim is about. Defaults to the session's project."},
+                        "statement": {"type": "string", "description": "Optional: the proposition to assert. Defaults to the finding's own text, which is usually right — reword only if the finding is phrased as a note rather than a claim."},
+                        "justification": {"type": "string", "description": "Optional label naming this route of support, e.g. 'measured-against-live-db' or 'reviewed-by-hand'. Use when the claim could also be supported a different way, so the two routes stay distinguishable."},
+                        "host": {"type": "string", "description": "Optional: set only when the claim is true of one machine rather than of the revision."}
+                    },
+                    "required": ["id"]
                 }
             },
             {
@@ -1858,6 +1877,92 @@ class MCPServer:
         tail = f' — was: "{was}"' if was else ""
         return {"content": [{"type": "text",
             "text": f"finding {entry_id} retracted ({reason}){tail}"}]}
+
+    def tool_agent_finding_promote(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Promote a finding into a scoped claim (migration 166).
+
+        The write surface for the agent-memory → claims path, whose CLI
+        half is `templedb claims promote`. An agent is the right caller
+        because it is the one that knows which of its findings is a
+        durable conclusion rather than a passing observation — that
+        judgement cannot be made from the text afterwards, which is the
+        whole reason migration 166 refuses to bulk-promote the 4,470
+        findings already on record.
+
+        The revision is resolved here rather than asked of the model.
+        Scope is the point of a claim, and a model guessing at a commit
+        id would manufacture exactly the unearned scope the calculus
+        exists to prevent; the branch head is a fact this process can
+        look up, so it does.
+        """
+        sid = self._agent_session_id("templedb_agent_finding_promote")
+        if isinstance(sid, dict): return sid
+        entry_id = (args.get("id") or "").strip()
+        if not entry_id:
+            return {"content": [{"type": "text", "text": "id is required"}],
+                    "isError": True}
+
+        from db_utils import query_one
+        from services import finding_promotion as fp
+        if not fp.ready():
+            return {"content": [{"type": "text",
+                "text": "promotion is unavailable: migration 166 has not been "
+                        "applied to this database"}], "isError": True}
+
+        slug = (args.get("project") or "").strip() or None
+        if slug:
+            project = query_one(
+                "SELECT id, slug FROM projects WHERE slug = ?", (slug,))
+        else:
+            project = query_one(
+                """SELECT p.id, p.slug FROM projects p
+                     JOIN agent_sessions s ON s.project_id = p.id
+                    WHERE s.id = ?""", (sid,))
+        if not project:
+            return {"content": [{"type": "text",
+                "text": "no project to scope this claim to — pass `project`"}],
+                "isError": True}
+
+        head = query_one(
+            """SELECT c.id, c.commit_hash FROM vcs_commits c
+                 JOIN vcs_branches b ON b.id = c.branch_id
+                WHERE c.project_id = ? AND b.is_default = 1
+                ORDER BY c.id DESC LIMIT 1""", (project["id"],))
+        if not head:
+            return {"content": [{"type": "text",
+                "text": f"{project['slug']} has no commit to scope a claim to"}],
+                "isError": True}
+
+        result = fp.promote(
+            session_id=sid, entry_id=entry_id,
+            project_id=project["id"], project_slug=project["slug"],
+            commit_id=head["id"],
+            statement=(args.get("statement") or "").strip() or None,
+            promoted_by=f"agent-session-{sid}",
+            host_name=(args.get("host") or "").strip() or None,
+            justification_label=(args.get("justification") or "").strip() or None,
+        )
+        if not result:
+            # Not isError, matching finding_remove: an id from another
+            # session is a mistake to correct, not a turn to abort.
+            return {"content": [{"type": "text",
+                "text": f"no finding {entry_id} in this session — nothing "
+                        f"promoted"}]}
+
+        refs = result["refs_total"]
+        got = result["refs_resolved"]
+        caveat = ""
+        if refs and not got:
+            caveat = (" None of its references resolved to graph entities, so "
+                      "this claim rests on your word alone.")
+        elif not refs:
+            caveat = (" It carries no references, so this claim rests on your "
+                      "word alone.")
+        return {"content": [{"type": "text",
+            "text": (f"finding {entry_id} promoted to claim #{result['claim_id']} "
+                     f"scoped to {project['slug']} @ {head['commit_hash'][:12]} "
+                     f"({got}/{refs} refs resolved).{caveat} Retracting the "
+                     f"finding will undercut this claim.")}]}
 
     def tool_agent_todo_add(self, args: Dict[str, Any]) -> Dict[str, Any]:
         sid = self._agent_session_id("templedb_agent_todo_add")

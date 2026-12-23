@@ -55,12 +55,34 @@ EVIDENCE_KIND = "AgentFinding"
 _SECTION = "findings"
 
 _ready_cache: Optional[bool] = None
+_ready_cache_db: Optional[str] = None
 
 
 def _ready() -> bool:
-    """True once migration 166 has landed. Cached across the process."""
-    global _ready_cache
-    if _ready_cache is None:
+    """True once migration 166 has landed.
+
+    Cached, but keyed on the database the answer was computed against.
+    A bare process-lifetime cache is wrong because `db_utils.DB_PATH` is
+    re-pointable: the agent test suite swaps it to its own database for
+    the duration of `tests/agent/`, and that database has no claims
+    tables at all.
+
+    Found by the suite itself. `store.remove_section_entry` calls into
+    this module on every finding deletion, so the agent tests evaluate
+    readiness against their own database, cache False — and every later
+    promotion in the same xdist worker silently returned None, because
+    `promote` is best-effort and a not-ready module no-ops rather than
+    raising. Passing alone and failing under `-n 8` is the signature of
+    exactly this shape, and the ordering only has to change once for it
+    to start lying.
+    """
+    global _ready_cache, _ready_cache_db
+    try:
+        import db_utils
+        current = getattr(db_utils, 'DB_PATH', None)
+    except Exception:
+        current = None
+    if _ready_cache is None or current != _ready_cache_db:
         try:
             from db_utils import query_one
             _ready_cache = query_one(
@@ -69,6 +91,7 @@ def _ready() -> bool:
             ) is not None
         except Exception:
             _ready_cache = False
+        _ready_cache_db = current
     return _ready_cache
 
 

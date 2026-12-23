@@ -449,6 +449,8 @@ UNSUPPORTED: Dict[str, Tuple[str, str]] = {
         ('reads-clock', '"stale" is an age'),
     'working_state_references_valid_files':
         ('derived-wide', 'vcs_working_state × project_files'),
+    'promoted_findings_are_reconciled':
+        ('derived-wide', 'agent_finding_promotions × agent_session_sections'),
     'foreign_keys_hold':
         ('digest-costlier', 'PRAGMA foreign_key_check walks every table'),
     'checkout_matches_db':

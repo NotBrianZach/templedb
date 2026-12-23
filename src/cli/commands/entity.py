@@ -3841,6 +3841,8 @@ WantedBy=timers.target
              self._check_no_stale_deploy_stage_runs),
             ('working_state_references_valid_files',
              self._check_working_state_files_exist),
+            ('promoted_findings_are_reconciled',
+             self._check_promoted_findings_are_reconciled),
             ('foreign_keys_hold',
              self._check_foreign_keys_hold),
             ('checkout_matches_db',
@@ -5816,6 +5818,77 @@ WantedBy=timers.target
             f"working_state #{r['id']} (project={r['project_id']}, "
             f"state={r['state']}, session={r['staged_by_session_id']}) "
             f"references missing project_files.id={r['file_id']}"
+            for r in rows
+        ]
+
+    def _check_promoted_findings_are_reconciled(self):
+        """Invariant: no promoted finding has vanished without undercutting
+        the claim it supported.
+
+        `claims promote` turns an agent's finding into supporting
+        evidence for a scoped claim (migration 166), and
+        `store.remove_section_entry` attaches the defeater when the
+        finding is retracted. That hook is the single chokepoint both
+        `templedb_agent_finding_remove` and the Emacs "user deleted it"
+        path pass through — and a hook is only as good as the build the
+        DELETING process is running.
+
+        Measured 2026-12-23, which is why this check exists: immediately
+        after a system-switch, the agent server was still executing the
+        previous store path, which predated `finding_promotion`
+        entirely. Retracting finding 1147/5e210cf137aa therefore deleted
+        the sections row and left claim #3019 reading `standing` on
+        evidence its own author had just withdrawn. The hook had not
+        failed; it was not present in the process that did the delete.
+        `long_lived_processes_match_installed_build` catches the stale
+        build, but only while the process is still up — it says nothing
+        about the rows that process already wrote.
+
+        So this is the reconciliation half, and it is deliberately not a
+        hook: it asks the question from the data rather than from the
+        code path, which is the only form that survives an out-of-process
+        writer, a direct SQL deletion, or a server running last month's
+        build.
+
+        A promotion whose finding is gone is NOT by itself a problem —
+        that is the normal end state of a retraction. The violation is
+        specifically `retracted_at IS NULL`: the promotion still claims
+        to be live support while the thing supporting it no longer
+        exists. The remedy is to attach the defeater that was missed:
+
+            finding_promotion.on_finding_retracted(session_id, entry_id)
+
+        which is idempotent and works from the promotion row alone,
+        because that row keeps the finding text precisely so the
+        evidence can outlive the finding.
+        """
+        from db_utils import query_all
+        try:
+            rows = query_all(
+                """SELECT p.session_id, p.entry_id, p.claim_id,
+                          substr(p.finding_text, 1, 60) AS gist
+                     FROM agent_finding_promotions p
+                LEFT JOIN agent_session_sections s
+                       ON s.session_id = p.session_id
+                      AND s.section = 'findings'
+                      AND s.entry_id = p.entry_id
+                    WHERE p.retracted_at IS NULL
+                      AND s.id IS NULL
+                    ORDER BY p.claim_id
+                    LIMIT 50"""
+            )
+        except Exception:
+            # Migration 166 not applied yet: nothing to reconcile, and a
+            # missing table is not a violated invariant.
+            return []
+        return [
+            f"claim #{r['claim_id']} still counts finding "
+            f"{r['session_id']}/{r['entry_id']} as support, but that finding "
+            f"is gone from agent_session_sections and the promotion was "
+            f"never marked retracted — the claim rests on withdrawn "
+            f"evidence (\"{r['gist']}...\"). Fix: "
+            f"finding_promotion.on_finding_retracted({r['session_id']}, "
+            f"'{r['entry_id']}')"
             for r in rows
         ]
 

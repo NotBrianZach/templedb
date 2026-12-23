@@ -27,8 +27,15 @@ import pytest
 @pytest.fixture
 def seeded(bootstrap_schema):
     """A project, a commit, an agent session and one finding."""
+    import uuid
     from db_utils import execute, query_one
-    slug = f"promote-{os.getpid()}"
+    # Per-instantiation, not per-process: these share bootstrap_schema
+    # with every other writing suite, and os.getpid() is only unique
+    # across xdist workers, not across the tests one worker runs. See
+    # test_promotion_reconciliation's fixture for what the collision
+    # cost.
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    slug = f"promote-{token}"
     execute("INSERT INTO projects (slug, name, git_branch) VALUES (?, ?, 'main')",
             (slug, slug))
     pid = query_one("SELECT id FROM projects WHERE slug = ?", (slug,))['id']
@@ -39,20 +46,20 @@ def seeded(bootstrap_schema):
     execute("INSERT INTO vcs_commits (project_id, branch_id, commit_hash, "
             "author, commit_message, commit_timestamp) "
             "VALUES (?, ?, ?, 'test', 'seed', '2026-12-22 00:00:00')",
-            (pid, bid, f"PROMO{os.getpid():011X}"))
+            (pid, bid, f"PROMO{token[:11].upper()}"))
     cid = query_one("SELECT id FROM vcs_commits WHERE project_id = ?",
                     (pid,))['id']
 
-    # Names carry the pid so parallel xdist workers cannot collide on
-    # them, the way the slug and commit hash above already do.
-    prov_name = f"fake-promote-{os.getpid()}"
+    # Every name carries the same token, so nothing here can collide
+    # with another worker or with this worker's next test.
+    prov_name = f"fake-promote-{token}"
     execute("INSERT INTO agent_providers (name, provider_kind) VALUES (?, ?)",
             (prov_name, 'fake'))
     prov = query_one("SELECT id FROM agent_providers WHERE name = ?",
                      (prov_name,))['id']
     execute("INSERT INTO agent_sessions (session_uuid, provider_id, "
             "project_id, status) VALUES (?, ?, ?, 'completed')",
-            (f"promote-uuid-{os.getpid()}", prov, pid))
+            (f"promote-uuid-{token}", prov, pid))
     sid = query_one("SELECT id FROM agent_sessions WHERE provider_id = ? "
                     "ORDER BY id DESC LIMIT 1", (prov,))['id']
 
