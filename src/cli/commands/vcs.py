@@ -3202,8 +3202,20 @@ class VCSCommands(Command):
                       f"NOT a faithful copy of git", file=sys.stderr)
                 print(f"     Paths are listed above; they are absent or "
                       f"contentless in the database.", file=sys.stderr)
-                print(f"     Re-run after fixing the cause; import is "
-                      f"idempotent per (commit, path).", file=sys.stderr)
+                # NOT "just re-run": import-history is not idempotent.
+                # `vcs_commits.commit_hash` is globally UNIQUE (schema.sql
+                # :2691, not scoped by project), so a second run collides
+                # on every commit it already wrote and reports one
+                # per-commit error each. Measured: re-importing a repo
+                # whose 39 commits were already in the database gave 38
+                # errors and 1 commit imported. Saying "re-run" here
+                # would send the reader into that wall.
+                print(f"     Re-running will NOT backfill these: commit "
+                      f"rows already written collide on a global UNIQUE "
+                      f"(vcs_commits.commit_hash).", file=sys.stderr)
+                print(f"     Fix the cause, then remove this project's "
+                      f"imported commits before re-importing.",
+                      file=sys.stderr)
                 return 1
 
             if stats['errors'] > 0:
