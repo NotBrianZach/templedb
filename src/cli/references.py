@@ -371,3 +371,125 @@ def _label(entity_id: int) -> Optional[str]:
 def resolve_many(refs: List[EntityRef],
                  default_kind: Optional[str] = None) -> List[Resolved]:
     return [resolve(r, default_kind=default_kind) for r in refs]
+
+
+# ---------------------------------------------------------------------
+# "What can I reference?"
+#
+# Lives here rather than in a command because more than one command
+# needs it and this module already owns the reference language. Copying
+# it into each caller is the mistake `scanner.classify_path` records
+# twice over: a second private copy of one rule is how `.rs` files ended
+# up classified as `api_route`.
+# ---------------------------------------------------------------------
+
+def sample_ref(kind: str, project: Optional[str] = None) -> str:
+    """One real, paste-ready external_ref for a kind.
+
+    A real sample rather than a `<id>` placeholder, because the
+    placeholder is wrong for half these kinds: only NUMERIC_KINDS are
+    row ids, so `machine:<id>` and `finding:<id>` would both be lies.
+    Showing what is actually in the column cannot be wrong about its own
+    shape.
+
+    Prefers a ref with something after the last ':' -- Symbol refs are
+    '<slug>:<file>:<name>' and the shortest one often has an empty name,
+    which reads as a formatting bug rather than as a symbol.
+    """
+    from db_utils import query_one
+    where, params = "kind = ?", [kind]
+    if project and kind in PROJECT_SCOPED_KINDS:
+        where += " AND external_ref LIKE ? || '/%'"
+        params.append(project)
+    elif project:
+        where += " AND external_ref LIKE ? || ':%'"
+        params.append(project)
+    row = query_one(
+        f"SELECT external_ref FROM entities WHERE {where} "
+        f"AND external_ref NOT LIKE '%:' "
+        f"ORDER BY length(external_ref) LIMIT 1", tuple(params))
+    if not row:
+        row = query_one(
+            f"SELECT external_ref FROM entities WHERE {where} "
+            f"ORDER BY length(external_ref) LIMIT 1", tuple(params))
+    return row['external_ref'] if row else '<ref>'
+
+
+#: Kinds that are not keyed by project, so no -p narrows them. Shown
+#: separately because telling a reader to pass -p for a `claim:` would
+#: be wrong.
+GLOBAL_LISTABLE_KINDS = ('Claim', 'Machine', 'Report', 'EditIntent',
+                         'Decision', 'TestRun', 'AgentFinding')
+
+
+def print_available(command: str, project: Optional[str] = None,
+                    note: Optional[str] = None) -> None:
+    """Print what can be referenced, for a command given no reference.
+
+    Counts come from the graph rather than from a fixed list, so this
+    cannot drift into advertising kinds that were never ingested -- a
+    kind nobody has ingested is exactly the one a reader would otherwise
+    waste a command discovering.
+    """
+    from db_utils import query_all
+
+    print(f"\n  templedb {command} — no reference given.\n")
+    if note:
+        print(f"  {note}\n")
+
+    if project:
+        rows = query_all(
+            """SELECT kind, COUNT(*) AS n FROM entities
+                WHERE external_ref LIKE ? || '/%'
+                   OR external_ref LIKE ? || ':%'
+             GROUP BY kind ORDER BY n DESC""",
+            (project, project))
+        if rows:
+            print(f"  In project {project}:")
+            for r in rows:
+                prefix = KIND_TO_PREFIX.get(r['kind'], r['kind'])
+                sample = sample_ref(r['kind'], project)
+                # Strip the slug that -p re-adds, so the example is
+                # paste-ready rather than illustrative.
+                if sample and r['kind'] in PROJECT_SCOPED_KINDS:
+                    sample = sample[len(project) + 1:]
+                print(f"    {r['n']:>6}  {prefix}:{sample}")
+            print()
+        else:
+            print(f"  Project {project} has no entities in the graph yet — "
+                  f"try `templedb ingest all`.\n")
+    else:
+        # Only when the caller has not already said how to supply one.
+        # `impact` takes its project POSITIONALLY, so printing "-p
+        # <slug>" underneath its own note contradicted it.
+        if not note:
+            print(f"  No project scope. `-p <slug>` or run from a project "
+                  f"root to list a project's files and commits.")
+        slugs = query_all(
+            "SELECT slug FROM projects WHERE slug IS NOT NULL "
+            "ORDER BY slug LIMIT 8")
+        if slugs:
+            names = ', '.join(s['slug'] for s in slugs)
+            print(f"  Projects: {names}"
+                  f"{' …' if len(slugs) == 8 else ''}")
+        print()
+
+    # Only kinds with rows: an empty kind is a dead end dressed as an
+    # option.
+    globals_ = query_all(
+        "SELECT kind, COUNT(*) AS n FROM entities WHERE kind IN (%s) "
+        "GROUP BY kind HAVING n > 0 ORDER BY n DESC"
+        % ','.join('?' * len(GLOBAL_LISTABLE_KINDS)),
+        GLOBAL_LISTABLE_KINDS)
+    if globals_:
+        print(f"  Not project-scoped (no -p needed):")
+        for r in globals_:
+            prefix = KIND_TO_PREFIX.get(r['kind'], r['kind'])
+            print(f"    {r['n']:>6}  {prefix}:{sample_ref(r['kind'], None)}")
+        print()
+
+    print(f"  Reference forms: file:src/logger.py  symbol:AgentService  "
+          f"claim:2604")
+    print(f"                   machine:zMothership2  commit:HEAD  "
+          f"Kind/slug/path")
+    print(f"  Every prefix: {', '.join(sorted(PREFIX_TO_KIND))}\n")

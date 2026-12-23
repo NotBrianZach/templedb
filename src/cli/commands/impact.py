@@ -85,6 +85,10 @@ class ImpactCommands(Command):
     def impact(self, args) -> int:
         from db_utils import get_project_by_slug
         from services import impact_service as imp
+        # Imported here, not at module scope, to match `_seed_from_ref`
+        # — this module keeps its heavier imports inside the methods
+        # that need them.
+        from cli import references as refs
 
         # `--ref` accepts the shared reference language (cli/references)
         # and lowers it onto the seed form this command already takes,
@@ -99,9 +103,14 @@ class ImpactCommands(Command):
                 return rc
 
         if not args.project_slug:
-            logger.error(
-                "No project. Pass it positionally, or give a --ref that "
-                "names one (File/<slug>/<path>), or run from a project root.")
+            # The old message said how to pass a project and not which
+            # ones exist, which leaves the reader to go find out
+            # elsewhere. Same listing `inspect`/`why` print, from the
+            # one implementation in cli/references.
+            refs.print_available(
+                'impact <slug> <path>',
+                note="No project. Pass it positionally, give a --ref that "
+                     "names one, or run from a project root.")
             return 1
 
         project = get_project_by_slug(args.project_slug)
@@ -112,10 +121,14 @@ class ImpactCommands(Command):
         seed_forms = [args.path, args.symbol, args.commit, args.entity,
                       args.diff]
         if not any(seed_forms):
-            logger.error(
-                "Give a path, or one of --symbol / --commit / --entity / "
-                "--diff / --ref. `templedb impact <slug> <path>` is the "
-                "common case.")
+            # The project IS known here, so the listing can be specific
+            # about what that project actually has rather than naming
+            # flags and leaving the reader to guess a path.
+            refs.print_available(
+                f'impact {args.project_slug} <path>',
+                project=args.project_slug,
+                note="Give a path, or one of --symbol / --commit / "
+                     "--entity / --diff / --ref.")
             return 1
 
         try:
