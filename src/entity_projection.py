@@ -138,6 +138,12 @@ SYNC_SCOPES: Dict[str, str] = {
     # this machine's database.
     'TestRun':        'machine-local',
     'InvariantCheck': 'machine-local',
+    # A promoted agent finding (migration 166). Machine-local for the
+    # same reason AgentSession is: it is keyed on a local
+    # agent_sessions.id, which names a different conversation on every
+    # peer. The CLAIM it supports stays fleet-scoped — the proposition
+    # travels, the observation behind it does not.
+    'AgentFinding':   'machine-local',
     # Nix store: default machine-local since per-machine.
     # Deployment references bump these implicitly at query time.
     'StorePath':    'machine-local',

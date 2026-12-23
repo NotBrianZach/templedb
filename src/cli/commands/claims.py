@@ -13,9 +13,18 @@ CLI:
   templedb claims status <slug>   -- six-valued label (claim calculus)
   templedb claims explain <id>    -- every route and defeater
   templedb claims stale <slug>    -- claims resting on inputs that moved
+  templedb claims promote ...     -- an agent finding becomes evidence
+  templedb claims promotions <id> -- what one session's findings became
 
 `stale` is the content axis and the other four are the revision axis;
 docs/INCREMENTAL_VERIFICATION.md argues why neither implies the other.
+
+`promote` is the write surface, and the only one here: it is the
+deliberate act that moves a proposition out of an agent's working memory
+(`agent_session_sections`, informal, session-scoped, deleted on
+retraction) and into the calculus (scoped, warranted, defeasible).
+Migration 166 argues why that act is manual and why a bulk backfill of
+the 4,470 existing findings would be a lie.
 """
 import json
 import sys
@@ -351,6 +360,105 @@ class ClaimsCommands(Command):
         print()
         return 0
 
+    # ── Promotion: agent working memory -> scoped claim ──────────────
+
+    def promote(self, args):
+        """Promote one agent finding into evidence for a scoped claim.
+
+        The deliberate act migration 166 exists for. Nothing promotes
+        itself: a finding says "I noticed this", a claim says "this
+        holds at revision R, and here is why", and the second is a
+        stronger speech act that somebody has to perform.
+        """
+        from db_utils import query_one
+        from services import finding_promotion as fp
+
+        if not fp.ready():
+            print("promotion table not present — migration 166 has not been "
+                  "applied yet.")
+            return 1
+
+        project = query_one("SELECT id, slug FROM projects WHERE slug = ?",
+                            (args.project_slug,))
+        if not project:
+            print(f"no such project: {args.project_slug}")
+            return 1
+
+        commit_id = args.commit_id
+        if commit_id is None:
+            # Resolve the project's branch head, and say which revision
+            # was chosen -- a promoted claim's scope is the whole point,
+            # so it must never be silently guessed.
+            row = query_one(
+                """SELECT c.id, c.commit_hash FROM vcs_commits c
+                     JOIN vcs_branches b ON b.id = c.branch_id
+                    WHERE c.project_id = ? AND b.is_default = 1
+                    ORDER BY c.id DESC LIMIT 1""",
+                (project["id"],))
+            if not row:
+                print("no commit to scope this claim to; pass --commit-id")
+                return 1
+            commit_id = row["id"]
+            print(f"  scoping to {row['commit_hash'][:12]} (branch head)")
+
+        result = fp.promote(
+            session_id=args.session_id,
+            entry_id=args.entry_id,
+            project_id=project["id"],
+            project_slug=project["slug"],
+            commit_id=commit_id,
+            statement=args.statement,
+            promoted_by=args.by,
+            host_name=args.host,
+            justification_label=args.justification,
+        )
+        if not result:
+            print(f"  nothing promoted — no finding {args.entry_id!r} in "
+                  f"session {args.session_id}, or it has no text")
+            return 1
+
+        print(f"\n  claim #{result['claim_id']}  {result['statement']}")
+        print(f"  warrant: {fp.WARRANT} (an agent's report, not a check)")
+        print(f"  refs:    {result['refs_resolved']}/{result['refs_total']} "
+              f"resolved to graph entities")
+        for r in result['refs']:
+            mark = '✓' if r['resolved'] else '?'
+            kind = r['kind'] or 'unresolved'
+            print(f"    {mark} {r['ref']}  [{kind}]")
+        if result['refs_total'] and not result['refs_resolved']:
+            print("  ! no reference resolved, so this claim rests on the "
+                  "agent's word alone")
+        print()
+        return 0
+
+    def promotions(self, args):
+        """What a session's findings became, and what has since been cut."""
+        from services import finding_promotion as fp
+        if not fp.ready():
+            print("promotion table not present — migration 166 has not been "
+                  "applied yet.")
+            return 1
+        rows = fp.promotions_for_session(args.session_id)
+        if args.json:
+            print(json.dumps([dict(r) for r in rows], indent=2, default=str))
+            return 0
+        print(f"\n═════ Promoted findings: session {args.session_id} ═════")
+        if not rows:
+            print("  (none — this session's findings are still working "
+                  "memory only)\n")
+            return 0
+        for r in rows:
+            state = 'retracted' if r['retracted_at'] else 'standing'
+            mark = '⊘' if r['retracted_at'] else '✓'
+            print(f"  {mark} claim #{r['claim_id']:<6} {state:<10} "
+                  f"refs {r['refs_resolved']}/{r['refs_total']}")
+            print(f"      {r['finding_text'][:100]}")
+            if r['retracted_at']:
+                print(f"      undercut {r['retracted_at']} by "
+                      f"{r['retracted_by']}")
+        print()
+        return 0
+
 
 def register(cli):
     """Register templedb claims command tree."""
@@ -409,3 +517,31 @@ def register(cli):
         help='Show only claims with this verdict')
     sl.add_argument('--json', action='store_true')
     cli.commands['claims.stale'] = cmd.stale
+
+    pr = sub.add_parser(
+        'promote',
+        help='Promote an agent finding into evidence for a scoped claim')
+    pr.add_argument('project_slug', help='Project the claim is about')
+    pr.add_argument('session_id', type=int, help='Agent session holding it')
+    pr.add_argument('entry_id', help='Finding id (from note_finding)')
+    pr.add_argument('--commit-id', type=int,
+                    help='Revision to scope the claim to; defaults to the '
+                         'default branch head, which is printed')
+    pr.add_argument('--statement',
+                    help="Proposition to assert. Defaults to the finding's "
+                         "own text -- rewording it on the agent's behalf "
+                         "would attribute a claim nobody made")
+    pr.add_argument('--host', help='Host, when the claim is host-specific')
+    pr.add_argument('--justification',
+                    help='Name this support route (claim_justifications.label)'
+                         ' instead of the synthesised default')
+    pr.add_argument('--by', default='human',
+                    help='Who is performing the promotion')
+    cli.commands['claims.promote'] = cmd.promote
+
+    pl = sub.add_parser(
+        'promotions',
+        help="A session's promoted findings and which have been undercut")
+    pl.add_argument('session_id', type=int)
+    pl.add_argument('--json', action='store_true')
+    cli.commands['claims.promotions'] = cmd.promotions

@@ -127,6 +127,38 @@ CREATE INDEX IF NOT EXISTS idx_agent_runs_owner
     ON agent_runs(owner_host, status)
     WHERE status = 'running';
 
+-- Migration 166. A finding promoted into claim evidence. Deliberately
+-- holds a COPY of the finding text: the sections row is hard-DELETEd on
+-- retraction and the session is later reaped by `ai agent gc`, so the
+-- row this evidence would otherwise join to is the one that disappears.
+-- No FK on session_id for the same reason -- cascading would destroy
+-- the evidence, blocking would break gc.
+CREATE TABLE IF NOT EXISTS agent_finding_promotions (
+    id              INTEGER PRIMARY KEY,
+    session_id      INTEGER NOT NULL,
+    entry_id        TEXT NOT NULL,
+    claim_id        INTEGER NOT NULL REFERENCES claims(id) ON DELETE CASCADE,
+    justification_id INTEGER REFERENCES claim_justifications(id)
+                      ON DELETE SET NULL,
+    finding_text    TEXT NOT NULL,
+    finding_text_hash TEXT NOT NULL,
+    refs_total      INTEGER NOT NULL DEFAULT 0,
+    refs_resolved   INTEGER NOT NULL DEFAULT 0,
+    refs_json       TEXT,
+    promoted_by     TEXT NOT NULL,
+    promoted_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    retracted_at    TEXT,
+    retracted_by    TEXT,
+    UNIQUE(session_id, entry_id, claim_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_finding_promotions_claim
+    ON agent_finding_promotions(claim_id);
+
+CREATE INDEX IF NOT EXISTS idx_finding_promotions_finding
+    ON agent_finding_promotions(session_id, entry_id)
+    WHERE retracted_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS agent_session_notes (
     session_id INTEGER PRIMARY KEY REFERENCES agent_sessions(id),
     goal_org TEXT,

@@ -723,12 +723,38 @@ def remove_section_entry(session_id, section, entry_id):
     until `templedb_agent_finding_remove` needed exactly that, to tell
     "retracted" apart from "there is no such finding, you are retracting
     a hallucinated id".
+
+    This is also the single chokepoint for retraction: both the MCP tool
+    and the Emacs "the user deleted it" path arrive here, so a finding
+    that was promoted into a claim (migration 166) has its defeater
+    attached from here rather than from either caller separately.
+
+    The import is lazy and the call is best-effort, matching how
+    claims_service is reached everywhere else. A store module reaching
+    up into services is the wrong direction in general; the alternative
+    was duplicating the hook in both callers, where the next caller
+    would forget it and a retracted finding would silently keep
+    supporting a claim. Promotion is rare, so the lookup costs one
+    indexed hit on the normal path.
     """
-    return _retry_on_lock(lambda: execute_rowcount(
+    removed = _retry_on_lock(lambda: execute_rowcount(
         """DELETE FROM agent_session_sections
             WHERE session_id = ? AND section = ? AND entry_id = ?""",
         (session_id, section, entry_id),
     ))
+    if removed and section == "findings":
+        try:
+            from services import finding_promotion
+            finding_promotion.on_finding_retracted(session_id, entry_id)
+        except Exception as e:
+            # Louder than a debug line, for the reason test_runner gives
+            # about its own defeater path: failing to attach a defeater
+            # leaves a claim resting on a finding its author has just
+            # withdrawn, and that failure is invisible from the outside.
+            _logger.warning(
+                "finding %s/%s was retracted but its promoted claim(s) were "
+                "not undercut: %s", session_id, entry_id, e)
+    return removed
 
 
 def remove_section(session_id, section):

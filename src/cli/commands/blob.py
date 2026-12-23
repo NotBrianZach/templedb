@@ -429,6 +429,19 @@ class BlobCommands(Command):
         ('tool_calls',                'args_hash'),        # 0, 0
         ('tool_calls',                'result_hash'),      # 0, 0
 
+        # Migration 165. A digest of a claim's (host, inputs) scope, so
+        # the whole of σ(c) fits in one UNIQUE constraint. It hashes
+        # scope VALUES, not file content, and its commonest value is
+        # the empty-string sentinel for "host-independent, no inputs" —
+        # which is not any blob's hash either.
+        ('claims',                    'scope_hash'),       # 0, 0
+
+        # Migration 166. A digest of the finding text as promoted, used
+        # to detect that a mutable finding has been reworded since the
+        # promotion was judged against it. The text itself lives in the
+        # same row, not in content_blobs.
+        ('agent_finding_promotions',  'finding_text_hash'),  # 0, 0
+
         # The audit log of what gc already deleted. Listing it as a
         # referent would make every past deletion pin the blob it
         # recorded deleting, which is circular.

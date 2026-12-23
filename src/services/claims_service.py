@@ -335,6 +335,20 @@ def undercut_claims_by_warrant(project_id: int,
         return []
 
 
+def attach_defeater(claim_id: int, evidence: Iterable[dict]) -> None:
+    """Public: attach undercutting evidence to a claim by id.
+
+    `undercut_claim` and `undercut_claims_by_warrant` both find the
+    claim first and then call this. A caller that ALREADY knows the
+    claim id — `finding_promotion.on_finding_retracted` holds one in
+    `agent_finding_promotions.claim_id` — would otherwise have to
+    re-derive a statement or warrant just to look up a row it can
+    already name, and reaching for the private `_attach_defeater` would
+    make the one entry point that matters the one nobody declared.
+    """
+    _attach_defeater(claim_id, evidence)
+
+
 def _attach_defeater(claim_id: int, evidence: Iterable[dict]) -> None:
     """Write the undercutting evidence rows and the graph edge.
 
@@ -466,7 +480,33 @@ _EVIDENCE_KINDS = {
         "invariant_checks", ref,
         "SELECT (check_name || ' ' || status) AS label "
         "FROM invariant_checks WHERE id = ?"),
+    # A promoted agent finding (migration 166). Labelled from
+    # agent_finding_promotions rather than agent_session_sections on
+    # purpose: the finding row is DELETED on retraction and the session
+    # is later reaped by `ai agent gc`, so the sections table is exactly
+    # the one that stops answering. The promotion row keeps the text as
+    # promoted, which is also the text the claim was judged against.
+    "AgentFinding": lambda ref: _agent_finding_label(ref),
 }
+
+
+def _agent_finding_label(ref: str) -> Optional[str]:
+    """Short label for an '<session_id>/<entry_id>' finding ref."""
+    try:
+        from db_utils import query_one
+        session_id, _, entry_id = str(ref).partition("/")
+        row = query_one(
+            "SELECT finding_text FROM agent_finding_promotions "
+            "WHERE session_id = ? AND entry_id = ? "
+            "ORDER BY promoted_at DESC LIMIT 1",
+            (session_id, entry_id),
+        )
+        if not row or not row["finding_text"]:
+            return f"finding {ref}"
+        text = row["finding_text"]
+        return text if len(text) <= 90 else text[:87] + "..."
+    except Exception:
+        return f"finding {ref}"
 
 
 def _mirror_to_graph(claim_id: int, project_id: int, commit_id: int,
