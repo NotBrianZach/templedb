@@ -7415,8 +7415,6 @@ WantedBy=timers.target
     # an angle path <nixpkgs> refers to something outside the project and
     # is none of this check's business.
     _NIX_REL_PATH = re.compile(r'(?<![\w"\'/])(\.\.?/[A-Za-z0-9._+\-/]+)')
-    _NIX_COMMENT = re.compile(r'#[^\n]*|/\*.*?\*/', re.DOTALL)
-    _NIX_DQ_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
     # Indented strings hold shell, and shell is full of ./paths that are
     # not nix path literals: `cp ./server.js $out/` in an installPhase,
     # `if [ -f ./public_key.gpg ]` in an activation script. Both appear in
@@ -7424,7 +7422,20 @@ WantedBy=timers.target
     # Whether those files ought to be tracked is a real question, but it
     # is a question about build inputs, not about nix imports, and a
     # check should test what it says it tests.
-    _NIX_IND_STRING = re.compile(r"''.*?''", re.DOTALL)
+    #
+    # Comments and strings are matched in ONE left-to-right pass, because
+    # each can contain what looks like the start of another: a shell
+    # comment inside an indented string may hold an apostrophe or a quote,
+    # and `#` inside a string is not a comment. Inside an indented string,
+    # ''' and ''$ and ''\\ are escapes rather than terminators. Treating
+    # ''${ as a terminator inverted string and code for the rest of the
+    # file, which both invented references and hid real ones.
+    _NIX_OPAQUE = re.compile(
+        r"""#[^\n]*"""
+        r"""|/\*.*?\*/"""
+        r"""|''(?:'''|''\$|''\\.|(?!'').)*''"""
+        r"""|"(?:[^"\\]|\\.)*\"""",
+        re.DOTALL)
     _NIX_UNTRACKED_BY_DESIGN = frozenset({
         'result', 'node_modules', '.direnv', 'dist', 'build', 'target',
         '__pycache__', '.venv', 'venv',
@@ -7439,8 +7450,7 @@ WantedBy=timers.target
         positive `modulesPath + "/profiles/qemu-guest.nix"`, where the
         path half is a string and the real reference is a variable.
         """
-        stripped = cls._NIX_DQ_STRING.sub(
-            '""', cls._NIX_IND_STRING.sub("''''", cls._NIX_COMMENT.sub('', source)))
+        stripped = cls._NIX_OPAQUE.sub(' "" ', source)
         refs = set()
         for raw in cls._NIX_REL_PATH.findall(stripped):
             if '${' in raw:

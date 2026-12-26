@@ -155,3 +155,36 @@ def test_reference_escaping_the_project_root_is_reported(checker):
 
 def test_self_reference_is_fine(checker):
     assert checker({'default.nix': 'src = ./.;'}, ['default.nix']) == []
+
+
+# ── Escapes inside indented strings ───────────────────────────────────────
+
+def test_escaped_interpolation_does_not_end_an_indented_string():
+    """''${ is a literal ${, not the end of the string.
+
+    system_config/home.nix gained a script using it, and every string
+    after that point was read as code and vice versa: three shell aliases
+    were reported and the real references went missing.
+    """
+    source = """
+      script = ''
+        slug="''${1%%:*}" sub="''${1#*:}"
+        cp ./inside $out
+      '';
+      alias = "ls ../schedules/2024.json | entr";
+      home.file.source = ./xmonad.hs;
+    """
+    assert refs(source) == {'./xmonad.hs'}
+
+
+def test_other_indented_string_escapes():
+    assert refs("a = '' x ''' ./no ''; b = ./yes;") == {'./yes'}
+    assert refs("a = '' x ''\\n ./no ''; b = ./yes;") == {'./yes'}
+
+
+def test_hash_inside_a_string_is_not_a_comment():
+    assert refs('a = "x # y"; b = ./yes;') == {'./yes'}
+
+
+def test_quote_inside_a_comment_does_not_open_a_string():
+    assert refs('# say "hi\na = ./yes; b = "z";') == {'./yes'}
