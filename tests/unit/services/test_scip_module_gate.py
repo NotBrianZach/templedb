@@ -192,3 +192,76 @@ def test_result_is_cached_per_file(ec):
     from db_utils import execute
     execute("DELETE FROM file_contents WHERE file_id = ?", (fid,))
     assert ec._scip_file_is_module(fid) is True
+
+
+@pytest.mark.parametrize('src, expected', [
+    ("function a(){ return b() }\n", 0),
+    ("import { b } from './b'\nexport const a = () => b()\n", 1),
+])
+def test_the_gate_holds_through_a_real_ingest(
+        ec, monkeypatch, tmp_path, src, expected):
+    """Every test above calls the gate directly with a project_files id.
+
+    The scan did not: it passed the File ENTITY's id, which matched no
+    content, so every script-scope file was assumed to be a module and
+    the gate never fired. Only going through `_ingest_scip` can see that.
+    """
+    import argparse
+    import hashlib
+    import json
+    import subprocess
+    from db_utils import execute, query_one
+
+    fid = _seed_file('scipe2e', src)
+    row = query_one("""SELECT p.id, p.slug, pf.file_type_id
+                         FROM project_files pf
+                         JOIN projects p ON p.id = pf.project_id
+                        WHERE pf.id = ?""", (fid,))
+    slug = row['slug']
+    other = "function b(){ return 1 }\n"
+    execute("INSERT INTO project_files (project_id, file_type_id, "
+            "file_path, file_name, status) "
+            "VALUES (?, ?, 'b.js', 'b.js', 'active')",
+            (row['id'], row['file_type_id']))
+    bid = query_one("SELECT id FROM project_files WHERE project_id = ? "
+                    "AND file_path = 'b.js'", (row['id'],))['id']
+    h = hashlib.sha256(other.encode()).hexdigest()
+    execute("INSERT OR IGNORE INTO content_blobs (hash_sha256, content_text, "
+            "content_type, file_size_bytes) VALUES (?, ?, 'text', ?)",
+            (h, other, len(other)))
+    execute("INSERT INTO file_contents (file_id, content_hash, is_current, "
+            "file_size_bytes, line_count) VALUES (?, ?, 1, ?, 1)",
+            (bid, h, len(other)))
+
+    # Push entity ids past the project_files ids, as in any real graph.
+    # Where the two happen to coincide the bug hides.
+    for n in range(300):
+        ec._upsert_entity('Symbol', f'{slug}:pad{n}', 'test')
+    for path in ('a.js', 'b.js'):
+        ec._upsert_entity('File', f'{slug}/{path}', 'git')
+    a_ent = ec._entity_id('File', f'{slug}/a.js')
+    b_ent = ec._entity_id('File', f'{slug}/b.js')
+    assert not query_one("SELECT 1 FROM project_files WHERE id = ?",
+                         (a_ent,)), 'ids coincide; this would prove nothing'
+
+    index = {'documents': [
+        {'relative_path': 'b.js',
+         'symbols': [{'symbol': 'x b.js/b().', 'display_name': 'b'}],
+         'occurrences': [{'symbol': 'x b.js/b().', 'symbol_roles': 1,
+                          'range': [0, 9, 10]}]},
+        {'relative_path': 'a.js', 'symbols': [],
+         'occurrences': [{'symbol': 'x b.js/b().', 'range': [0, 22, 23]}]},
+    ]}
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda *a, **k: argparse.Namespace(
+            returncode=0, stdout=json.dumps(index), stderr=''))
+    scip = tmp_path / 'index.scip'
+    scip.write_bytes(b'')
+
+    assert ec._ingest_scip(argparse.Namespace(
+        project=slug, subdir=None, scip_index=str(scip))) in (0, None)
+    n = query_one("""SELECT COUNT(*) AS n FROM relations
+                      WHERE from_entity_id = ? AND kind = 'imports'
+                        AND to_entity_id = ?""", (a_ent, b_ent))['n']
+    assert n == expected

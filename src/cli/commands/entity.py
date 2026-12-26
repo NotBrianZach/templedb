@@ -1833,7 +1833,13 @@ WantedBy=timers.target
             # every inferred edge FROM it is wrong. Checked once per
             # document rather than per target. See
             # `_scip_file_is_module`.
-            if import_targets and not self._scip_file_is_module(file_id):
+            #
+            # `file_id` in this loop is a graph entity id. The gate reads
+            # file content, which is keyed by project_files.id -- passing
+            # the entity id found no content, and no content means
+            # "assume a module", so the gate never fired.
+            if import_targets and not self._scip_file_is_module(
+                    self._project_file_id(slug, project_relative)):
                 logger.debug(
                     "scip: %s has no module syntax; dropping %d inferred "
                     "imports edge(s) — script-scope references are not "
@@ -8638,8 +8644,24 @@ WantedBy=timers.target
         r'''require\s*\(|module\.exports)''',
         re.MULTILINE)
 
-    def _scip_file_is_module(self, file_id: int) -> bool:
+    @staticmethod
+    def _project_file_id(slug: str, file_path: str) -> Optional[int]:
+        """project_files.id for a path -- NOT the File entity's id."""
+        from db_utils import query_one
+        row = query_one(
+            """SELECT pf.id
+                 FROM project_files pf
+                 JOIN projects p ON p.id = pf.project_id
+                WHERE p.slug = ? AND pf.file_path = ?
+                  AND pf.status = 'active'""",
+            (slug, file_path))
+        return row['id'] if row else None
+
+    def _scip_file_is_module(self, project_file_id: Optional[int]) -> bool:
         """Can this file import at all?
+
+        Takes a project_files.id (see `_project_file_id`), not the graph
+        entity id the scip walk calls `file_id`.
 
         The scip adapter infers File→imports→File from ANY cross-file
         reference (see the emission site). For ES modules that is a
@@ -8664,13 +8686,13 @@ WantedBy=timers.target
         matters -- a file with no module syntax cannot be the importer
         regardless of what it references.
 
-        Cached per file_id: one document can hold thousands of
+        Cached per file: one document can hold thousands of
         occurrences and this would otherwise be a query per reference.
         """
         if not hasattr(self, '_module_syntax_cache'):
             self._module_syntax_cache = {}
-        if file_id in self._module_syntax_cache:
-            return self._module_syntax_cache[file_id]
+        if project_file_id in self._module_syntax_cache:
+            return self._module_syntax_cache[project_file_id]
 
         from db_utils import query_one
         row = query_one(
@@ -8678,7 +8700,7 @@ WantedBy=timers.target
                  FROM file_contents fc
                  JOIN content_blobs cb ON cb.hash_sha256 = fc.content_hash
                 WHERE fc.file_id = ? AND fc.is_current = 1""",
-            (file_id,))
+            (project_file_id,))
         text = (row or {}).get('content_text') if row else None
         if text is None:
             # No text to judge (binary, or content not stored). Assume a
@@ -8688,7 +8710,7 @@ WantedBy=timers.target
             result = True
         else:
             result = bool(self._MODULE_SYNTAX_RE.search(text))
-        self._module_syntax_cache[file_id] = result
+        self._module_syntax_cache[project_file_id] = result
         return result
 
     @staticmethod
