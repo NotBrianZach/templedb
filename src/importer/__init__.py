@@ -895,8 +895,11 @@ class WorkingStateDetector:
                 # reactivation only puts back one of the two things that
                 # make the row real.
                 if was_tombstoned:
+                    # 'archived' (history-only, see git_history.py) was
+                    # never deleted, so matching bytes are a live file.
                     unchanged_since_deletion = bool(
-                        last_committed
+                        tracked_status.get(rel_path) == 'deleted'
+                        and last_committed
                         and last_committed['content_hash']
                         == file_content.hash_sha256)
                     if unchanged_since_deletion:

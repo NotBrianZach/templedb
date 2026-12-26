@@ -85,6 +85,12 @@ class TestClassifyPath(unittest.TestCase):
         self.assertEqual(self.classify('pytest.ini'), 'pytest_config')
         self.assertEqual(self.classify('LICENSE.txt'), 'license')
 
+    def test_web_app_manifests_are_json(self):
+        """bza's game manifest read as deleted on every workspace scan."""
+        self.assertEqual(self.classify('manifest.webmanifest'), 'config_json')
+        self.assertEqual(self.classify('public/play/site.webmanifest'),
+                         'config_json')
+
     def test_interface_and_doc_formats(self):
         self.assertEqual(self.classify('api.proto'), 'protobuf')
         self.assertEqual(self.classify('schema.graphql'), 'graphql')

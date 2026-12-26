@@ -248,6 +248,9 @@ FILE_TYPE_PATTERNS = [
     (r'\.ya?ml$', 'config_yaml', None),
     (r'\.jsonc$', 'config_json', None),
     (r'\.json$', 'config_json', None),
+    # Web app manifests. Unclassified, a tracked one read as deleted on every
+    # scan of a workspace, which has no git index to fall back on.
+    (r'\.webmanifest$', 'config_json', None),
     (r'\.toml$', 'config_toml', None),
     (r'\.(ini|cfg|conf|properties)$', 'config_file', None),
 

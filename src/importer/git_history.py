@@ -15,13 +15,16 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 
+from db_utils import transaction
 from logger import get_logger
 from repositories import VCSRepository, FileRepository, ProjectRepository
-from importer.content import ContentStore, FileContent
 from importer.scanner import (
     classify_path, GENERIC_TEXT_TYPE, GENERIC_BINARY_TYPE)
 
 logger = get_logger(__name__)
+
+GITLINK_MODE = '160000'  # tree entry for a submodule
+ABSENT_MODE = '000000'   # the missing side of an add or delete
 
 
 @dataclass
@@ -35,7 +38,7 @@ class GitCommit:
     timestamp: str
     message: str
     parent_hashes: List[str]
-    files_changed: List[str]
+    files_changed: List[Tuple[str, str]]
 
 
 @dataclass
@@ -44,6 +47,10 @@ class GitRef:
     name: str
     ref_type: str  # 'branch' or 'tag'
     commit_hash: str
+
+
+class FileImportError(RuntimeError):
+    """A named path could not be recorded at its Git commit."""
 
 
 class GitHistoryImporter:
@@ -63,7 +70,6 @@ class GitHistoryImporter:
         self.project_repo = ProjectRepository()
         self.vcs_repo = VCSRepository()
         self.file_repo = FileRepository()
-        self.content_store = ContentStore()
 
         # Verify git repo
         if not (self.git_repo_path / '.git').exists():
@@ -97,281 +103,165 @@ class GitHistoryImporter:
             'errors': 0
         }
 
-        # Per-file outcomes, accumulated by _import_commit. Instance state
-        # rather than a return value because _import_commit already returns
-        # nothing to three callers' worth of existing code, and a per-file
-        # failure must not look like a per-commit one: `errors` counts
-        # commits that died outright, and conflating the two is what let a
-        # run drop most of a project and still print a zero error count.
+        refs = self._get_all_refs()
+        if branch:
+            refs = [r for r in refs if r.ref_type == 'branch'
+                    and r.name in (branch, f'refs/heads/{branch}')]
+            if not refs:
+                raise ValueError(f"Branch not found: {branch}")
+
+        # Peel only selected tags, after applying the branch filter.
+        for ref in refs:
+            if ref.ref_type == 'tag':
+                ref.commit_hash = subprocess.check_output(
+                    ['git', 'rev-parse', '--verify', ref.commit_hash + '^{commit}'],
+                    cwd=self.git_repo_path, text=True).strip()
+
+        commits = self._get_all_commits(refs)
+        # Inserting a commit advances its branch via a trigger. Never use
+        # main as scratch space when importing a different branch alone.
+        branch_names = [r.name.removeprefix('refs/heads/') for r in refs
+                        if r.ref_type == 'branch']
+        self._branch_name = ('main' if 'main' in branch_names or not branch_names
+                             else branch_names[0])
         self._files_versioned = 0
-        self._file_failures: List[Tuple[str, str, str]] = []
-
+        operation = "starting import"
         try:
-            # Get all refs (branches and tags)
-            refs = self._get_all_refs()
-            logger.info(f"Found {len(refs)} refs")
-
-            # Filter to specific branch if requested
-            if branch:
-                refs = [r for r in refs if r.name == branch or r.name == f'refs/heads/{branch}']
-                if not refs:
-                    raise ValueError(f"Branch not found: {branch}")
-
-            # Get all commits reachable from refs
-            all_commits = self._get_all_commits(refs)
-            logger.info(f"Found {len(all_commits)} commits")
-
-            # Import commits in topological order (parents before children)
-            sorted_commits = self._topological_sort(all_commits)
-
-            with self.vcs_repo.transaction():
-                # Import commits
-                for commit in sorted_commits:
-                    try:
-                        self._import_commit(commit)
-                        stats['commits_imported'] += 1
-
-                        if stats['commits_imported'] % 10 == 0:
-                            logger.info(f"Imported {stats['commits_imported']}/{len(sorted_commits)} commits")
-
-                    except Exception as e:
-                        logger.error(f"Failed to import commit {commit.hash}: {e}")
-                        stats['errors'] += 1
-
-                # Import branches and tags
-                for ref in refs:
-                    try:
+            with transaction() as db:
+                # db_utils defers BEGIN until the first write and only rolls
+                # back at depth zero. Keep an inner failure local even when
+                # our caller owns a transaction and receives failure stats.
+                started = not db.in_transaction
+                if started:
+                    db.execute("BEGIN")
+                db.execute("SAVEPOINT git_history")
+                try:
+                    for commit in commits:
+                        operation = f"commit {commit.hash}"
+                        if self._import_commit(commit):
+                            stats['commits_imported'] += 1
+                    for ref in refs:
+                        operation = f"ref {ref.name}"
                         if ref.ref_type == 'branch':
                             self._import_branch(ref)
                             stats['branches_imported'] += 1
                         else:
                             self._import_tag(ref)
                             stats['tags_imported'] += 1
-
-                    except Exception as e:
-                        logger.error(f"Failed to import ref {ref.name}: {e}")
-                        stats['errors'] += 1
-
-            stats['files_versioned'] = self._files_versioned
-            stats['files_failed'] = len(self._file_failures)
-
-            logger.info("Git history import complete")
-            logger.info(f"  Commits: {stats['commits_imported']}")
-            logger.info(f"  Branches: {stats['branches_imported']}")
-            logger.info(f"  Tags: {stats['tags_imported']}")
-            logger.info(f"  Files versioned: {stats['files_versioned']}")
-            if stats['errors'] > 0:
-                logger.warning(f"  Errors: {stats['errors']}")
-
-            # Name the dropped paths rather than only counting them. A
-            # count alone sends the reader back through the log to find
-            # out what is missing, and the log line for each is a warning
-            # among thousands of info lines.
-            if stats['files_failed']:
-                logger.error(
-                    f"  Files FAILED: {stats['files_failed']} — these paths "
-                    f"are absent or contentless in the database")
-                shown = self._file_failures[:20]
-                for commit_hash, file_path, message in shown:
-                    logger.error(
-                        f"    {file_path} at {commit_hash[:8]}: {message}")
-                if len(self._file_failures) > len(shown):
-                    logger.error(
-                        f"    ... and {len(self._file_failures) - len(shown)} "
-                        f"more")
-
+                except BaseException:
+                    if started:
+                        db.rollback()
+                    elif db.in_transaction:
+                        db.execute("ROLLBACK TO git_history")
+                    raise
+                finally:
+                    if db.in_transaction:
+                        db.execute("RELEASE git_history")
+                operation = "committing import"
+        except Exception as exc:
+            logger.error(f"Git history import rolled back during {operation}: {exc}",
+                         exc_info=True)
+            stats = dict.fromkeys(stats, 0)
+            stats['files_failed' if isinstance(exc, FileImportError) else 'errors'] = 1
             return stats
 
-        except Exception as e:
-            logger.error(f"Git history import failed: {e}", exc_info=True)
-            raise
+        stats['files_versioned'] = self._files_versioned
+        logger.info(f"Git history import complete: {stats}")
+        return stats
 
     def _get_all_refs(self) -> List[GitRef]:
         """Get all branches and tags from git repository"""
+        output = subprocess.check_output(
+            ['git', 'for-each-ref', '--format=%(refname) %(objectname)',
+             'refs/heads/', 'refs/tags/'], cwd=self.git_repo_path, text=True)
         refs = []
-
-        try:
-            # Get branches
-            output = subprocess.check_output(
-                ['git', 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/'],
-                cwd=self.git_repo_path,
-                text=True
-            ).strip()
-
-            for line in output.split('\n'):
-                if not line:
-                    continue
-
-                parts = line.split()
-                if len(parts) >= 2:
-                    ref_name = parts[0]
-                    commit_hash = parts[1]
-
-                    refs.append(GitRef(
-                        name=ref_name,
-                        ref_type='branch',
-                        commit_hash=commit_hash
-                    ))
-
-            # Get tags
-            output = subprocess.check_output(
-                ['git', 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/tags/'],
-                cwd=self.git_repo_path,
-                text=True
-            ).strip()
-
-            for line in output.split('\n'):
-                if not line:
-                    continue
-
-                parts = line.split()
-                if len(parts) >= 2:
-                    ref_name = parts[0]
-                    commit_hash = parts[1]
-
-                    refs.append(GitRef(
-                        name=ref_name,
-                        ref_type='tag',
-                        commit_hash=commit_hash
-                    ))
-
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to get git refs: {e}")
-
+        for line in output.splitlines():
+            name, sha = line.split()
+            kind = 'branch' if name.startswith('refs/heads/') else 'tag'
+            refs.append(GitRef(name, kind, sha))
         return refs
 
     def _get_all_commits(self, refs: List[GitRef]) -> List[GitCommit]:
-        """Get all commits reachable from given refs"""
-        commits_by_hash = {}
-
-        try:
-            # Get commit list with metadata
-            # Format: hash|author|author_email|committer|committer_email|timestamp|subject|parents
-            format_str = '%H|%an|%ae|%cn|%ce|%ai|%s|%P'
-
-            ref_commits = [ref.commit_hash for ref in refs]
-
-            output = subprocess.check_output(
-                ['git', 'log', '--all', f'--format={format_str}'],
-                cwd=self.git_repo_path,
-                text=True
-            ).strip()
-
-            for line in output.split('\n'):
-                if not line:
-                    continue
-
-                parts = line.split('|')
-                if len(parts) < 7:
-                    continue
-
-                commit_hash = parts[0]
-                author = parts[1]
-                author_email = parts[2]
-                committer = parts[3]
-                committer_email = parts[4]
-                timestamp = parts[5]
-                subject = parts[6]
-                parents = parts[7].split() if len(parts) > 7 else []
-
-                # Get full commit message
-                message = self._get_commit_message(commit_hash)
-
-                # Get files changed in this commit
-                files_changed = self._get_commit_files(commit_hash)
-
-                commits_by_hash[commit_hash] = GitCommit(
-                    hash=commit_hash,
-                    author=author,
-                    author_email=author_email,
-                    committer=committer,
-                    committer_email=committer_email,
-                    timestamp=timestamp,
-                    message=message,
-                    parent_hashes=parents,
-                    files_changed=files_changed
-                )
-
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Failed to get git commits: {e}")
-
-        return list(commits_by_hash.values())
+        """Read only the captured tips, parents first. Git errors must propagate."""
+        if not refs:
+            return []
+        output = subprocess.check_output(
+            ['git', 'log', '--reverse', '--topo-order',
+             '--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%ai%x00%P',
+             *[ref.commit_hash for ref in refs], '--'],
+            cwd=self.git_repo_path, text=True)
+        commits = []
+        for line in output.splitlines():
+            sha, author, email, committer, c_email, timestamp, parents = line.split('\0')
+            parent_hashes = parents.split()
+            commits.append(GitCommit(
+                sha, author, email, committer, c_email, timestamp,
+                self._get_commit_message(sha), parent_hashes,
+                self._get_commit_files(sha, parent_hashes)))
+        return commits
 
     def _get_commit_message(self, commit_hash: str) -> str:
-        """Get full commit message"""
-        try:
-            output = subprocess.check_output(
-                ['git', 'log', '-1', '--format=%B', commit_hash],
-                cwd=self.git_repo_path,
-                text=True
-            ).strip()
-            return output
-        except Exception:
-            return ""
+        return subprocess.check_output(
+            ['git', 'log', '-1', '--format=%B', commit_hash],
+            cwd=self.git_repo_path, text=True).strip()
 
-    def _get_commit_files(self, commit_hash: str) -> List[str]:
-        """Get list of files changed in commit"""
-        try:
-            output = subprocess.check_output(
-                # `--root` is required, not cosmetic. Without it
-                # diff-tree emits NOTHING for a root commit, because
-                # there is no parent to diff against — so the initial
-                # commit of every repository imported zero file
-                # versions, which for most projects is where the bulk
-                # of the tree first appears. Measured on a two-commit
-                # fixture: the root commit holds 14 files and
-                # diff-tree reported 0; with --root it reports 14, and
-                # non-root commits are byte-identical either way.
-                ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r',
-                 '--root', commit_hash],
-                cwd=self.git_repo_path,
-                text=True
-            ).strip()
+    def _get_commit_files(self, commit_hash: str, parents: List[str]) -> List[Tuple[str, str]]:
+        """Use explicit deletions, including the old side of a rename."""
+        revisions = [parents[0], commit_hash] if parents else ['--root', commit_hash]
+        output = subprocess.check_output(
+            ['git', 'diff-tree', '--no-commit-id', '--raw', '-z',
+             '--no-renames', '-r', *revisions, '--'], cwd=self.git_repo_path)
+        fields = output.decode('utf-8').removesuffix('\0').split('\0') if output else []
+        changes = []
+        for meta, path in zip(fields[::2], fields[1::2], strict=True):
+            old_mode, new_mode, _, _, status = meta.removeprefix(':').split()
+            # A submodule entry names a commit in another repository, so
+            # there is no blob here to read and `git show` exits 128.
+            # Skip it rather than failing the whole import, but keep the
+            # file half of a change between a file and a submodule.
+            if GITLINK_MODE in (old_mode, new_mode):
+                logger.warning(f"Skipping submodule {path} at {commit_hash[:8]}: "
+                               "its content lives in another repository")
+                if old_mode not in (GITLINK_MODE, ABSENT_MODE):
+                    status = 'D'
+                elif new_mode not in (GITLINK_MODE, ABSENT_MODE):
+                    status = 'A'
+                else:
+                    continue
+            changes.append((status, path))
+        return changes
 
-            return [f for f in output.split('\n') if f]
+    def _verify_existing_commit(self, commit_id: int, commit: GitCommit):
+        """Refuse to silently reuse incomplete imports or rewrite prior history."""
+        rows = self.vcs_repo.query_all("""
+            SELECT s.file_path, s.change_type, b.hash_sha256
+            FROM vcs_file_states s
+            LEFT JOIN content_blobs b ON b.hash_sha256 = s.content_hash
+            WHERE s.commit_id = ?
+        """, (commit_id,))
+        states = {row['file_path']: row for row in rows}
+        for status, path in commit.files_changed:
+            row = states.get(path)
+            if (not row or (row['change_type'] == 'deleted') != (status == 'D')
+                    or (status != 'D' and not row['hash_sha256'])):
+                raise FileImportError(
+                    f"Incomplete existing history for {path} at {commit.hash}. "
+                    "Inspect the earlier import before retrying.")
 
-        except Exception:
-            return []
-
-    def _topological_sort(self, commits: List[GitCommit]) -> List[GitCommit]:
-        """Sort commits in topological order (parents before children)"""
-        commits_by_hash = {c.hash: c for c in commits}
-
-        visited = set()
-        result = []
-
-        def visit(commit_hash: str):
-            if commit_hash in visited:
-                return
-            if commit_hash not in commits_by_hash:
-                return  # Parent not in our set
-
-            commit = commits_by_hash[commit_hash]
-
-            # Visit parents first
-            for parent_hash in commit.parent_hashes:
-                visit(parent_hash)
-
-            visited.add(commit_hash)
-            result.append(commit)
-
-        # Visit all commits
-        for commit in commits:
-            visit(commit.hash)
-
-        return result
-
-    def _import_commit(self, commit: GitCommit):
-        """Import a single commit into database"""
-
+    def _import_commit(self, commit: GitCommit) -> bool:
         # Check if commit already exists
         existing = self.vcs_repo.get_commit_by_hash(self.project_id, commit.hash)
         if existing:
-            logger.debug(f"Commit {commit.hash[:8]} already imported")
-            return
+            # Earlier versions could persist just the commit row. A matching
+            # SHA alone must not declare such a history complete. Restrict
+            # this check to Git imports, since native commits can have a
+            # different delta from their exported Git counterparts.
+            if (existing['commit_hash'] in (commit.hash[:16].upper(), commit.hash)
+                    and self.vcs_repo._file_changes_normalized()):
+                self._verify_existing_commit(existing['id'], commit)
+            return False
 
-        # Get or create branch (assume main for now, will be updated by ref import)
-        branch_id = self.vcs_repo.get_or_create_branch(self.project_id, 'main')
+        branch_id = self.vcs_repo.get_or_create_branch(self.project_id, self._branch_name)
 
         # Create commit record.
         #
@@ -423,141 +313,78 @@ class GitHistoryImporter:
                 commit=False
             )
 
-        # Import file versions at this commit.
-        #
-        # A failure here is per-FILE and must be counted as such. This
-        # handler used to log a warning and nothing else: `stats['errors']`
-        # is incremented only by the per-commit handler in
-        # import_full_history, so a run that lost every file in a commit
-        # still counted that commit as imported and finished with
-        # "Errors: 0". `vcs import-history oeisgame` printed exactly that
-        # on 2026-12-23 while dropping ~20 paths, which is why the damage
-        # was found by reading the database rather than by the tool.
-        for file_path in commit.files_changed:
+        for status, file_path in commit.files_changed:
             try:
-                self._import_file_version(commit_id, commit.hash, file_path)
-                self._files_versioned += 1
-            except Exception as e:
-                self._file_failures.append(
-                    (commit.hash, file_path, str(e)))
-                logger.warning(
-                    f"Could not import {file_path} at {commit.hash[:8]}: {e}")
+                self._import_file_version(commit_id, commit.hash, file_path, status)
+            except Exception as exc:
+                raise FileImportError(f"{file_path} at {commit.hash}: {exc}") from exc
+            self._files_versioned += 1
+        return True
 
-    def _import_file_version(self, commit_id: int, commit_hash: str, file_path: str):
-        """Import a file version at a specific commit"""
-
-        # Get file content at this commit
-        try:
-            content = subprocess.check_output(
-                ['git', 'show', f'{commit_hash}:{file_path}'],
-                cwd=self.git_repo_path
-            )
-
-            # Try to decode as text
-            try:
-                content_text = content.decode('utf-8')
-                file_content = FileContent(
-                    content_text=content_text,
-                    content_blob=None,
-                    content_type='text',
-                    encoding='utf-8',
-                    file_size=len(content),
-                    line_count=content_text.count('\n') + 1 if content_text else 0,
-                    hash_sha256=hashlib.sha256(content).hexdigest()
-                )
-            except UnicodeDecodeError:
-                # Binary file
-                file_content = FileContent(
-                    content_text=None,
-                    content_blob=content,
-                    content_type='binary',
-                    encoding=None,
-                    file_size=len(content),
-                    line_count=0,
-                    hash_sha256=hashlib.sha256(content).hexdigest()
-                )
-
-            # Get or create file record
-            file_record = self.file_repo.get_by_path(self.project_id, file_path)
-
+    def _import_file_version(self, commit_id: int, commit_hash: str, file_path: str,
+                             status: str):
+        file_record = self.file_repo.get_by_path(self.project_id, file_path)
+        if status == 'D':
             if not file_record:
-                # Create file record
-                file_name = Path(file_path).name
-                component_name = Path(file_path).stem
-                file_type_id = self._get_file_type_id(
-                    file_path, is_binary=file_content.content_type == 'binary')
-
-                file_id = self.file_repo.execute("""
-                    INSERT INTO project_files
-                    (project_id, file_path, file_name, file_type_id, component_name)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (self.project_id, file_path, file_name, file_type_id, component_name), commit=False)
-            else:
-                # `get_file_by_path` projects `pf.id`, not `pf.id AS
-                # file_id`, so this raised KeyError('file_id') for every
-                # path that ALREADY had a row — i.e. every file in a
-                # project that was imported before its history was. The
-                # per-file handler then logged it as a warning and the run
-                # still reported success.
-                file_id = file_record['id']
-
-            # Store content blob (deduplication via INSERT OR IGNORE)
-            if file_content.content_type == 'text':
-                self.file_repo.execute("""
-                    INSERT OR IGNORE INTO content_blobs
-                    (hash_sha256, content_text, content_blob, content_type, encoding, file_size_bytes)
-                    VALUES (?, ?, NULL, ?, ?, ?)
-                """, (
-                    file_content.hash_sha256,
-                    file_content.content_text,
-                    file_content.content_type,
-                    file_content.encoding,
-                    file_content.file_size
-                ), commit=False)
-            else:
-                self.file_repo.execute("""
-                    INSERT OR IGNORE INTO content_blobs
-                    (hash_sha256, content_text, content_blob, content_type, encoding, file_size_bytes)
-                    VALUES (?, NULL, ?, ?, ?, ?)
-                """, (
-                    file_content.hash_sha256,
-                    file_content.content_blob,
-                    file_content.content_type,
-                    file_content.encoding,
-                    file_content.file_size
-                ), commit=False)
-
-            # Record in commit_files with proper change type
-            change_type = 'added' if not file_record else 'modified'
+                raise ValueError("missing file record for deletion")
             self.vcs_repo.record_file_change(
-                commit_id=commit_id,
-                file_id=file_id,
-                change_type=change_type,
-                old_hash=None,
-                new_hash=file_content.hash_sha256,
-                new_path=file_path
-            )
+                commit_id=commit_id, file_id=file_record['id'],
+                change_type='deleted', old_path=file_path)
+            return
 
-        except subprocess.CalledProcessError:
-            # File was deleted at this commit
-            file_record = self.file_repo.get_by_path(self.project_id, file_path)
-            if file_record:
-                # Same wrong key as the create path above; here it meant a
-                # deletion never got recorded, which is half of why
-                # long-dead paths came back as active rows.
-                file_id = file_record['id']
-                self.vcs_repo.record_file_change(
-                    commit_id=commit_id,
-                    file_id=file_id,
-                    change_type='deleted',
-                    old_hash=None,
-                    new_hash=None,
-                    old_path=file_path
-                )
+        content = subprocess.check_output(
+            ['git', 'show', f'{commit_hash}:{file_path}'], cwd=self.git_repo_path)
+
+        digest = hashlib.sha256(content).hexdigest()
+        try:
+            text = content.decode('utf-8')
+        except UnicodeDecodeError:
+            text = None
+        binary = text is None
+
+        if not file_record:
+            # History needs a stable file id, but does not populate the
+            # working tree. Never publish a historical path as an active
+            # file with no current content, even transiently.
+            file_name = Path(file_path).name
+            component_name = Path(file_path).stem
+            file_type_id = self._get_file_type_id(
+                file_path, is_binary=binary)
+
+            file_id = self.file_repo.execute("""
+                INSERT INTO project_files
+                (project_id, file_path, file_name, file_type_id, component_name, status)
+                VALUES (?, ?, ?, ?, ?, 'archived')
+            """, (self.project_id, file_path, file_name, file_type_id, component_name), commit=False)
+        else:
+            # `get_file_by_path` projects `pf.id`, not `pf.id AS
+            # file_id`, so this raised KeyError('file_id') for every
+            # path that ALREADY had a row — i.e. every file in a
+            # project that was imported before its history was. The
+            # per-file handler then logged it as a warning and the run
+            # still reported success.
+            file_id = file_record['id']
+
+        self.file_repo.execute("""
+            INSERT INTO content_blobs
+            (hash_sha256, content_text, content_blob, content_type, encoding, file_size_bytes)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hash_sha256) DO NOTHING
+        """, (digest, text, content if binary else None, 'binary' if binary else 'text',
+              None if binary else 'utf-8', len(content)), commit=False)
+
+        change_type = 'added' if status == 'A' else 'modified'
+        self.vcs_repo.record_file_change(
+            commit_id=commit_id,
+            file_id=file_id,
+            change_type=change_type,
+            old_hash=None,
+            new_hash=digest,
+            new_path=file_path
+        )
 
     def _import_branch(self, ref: GitRef):
         """Import a branch reference"""
-        branch_name = ref.name.replace('refs/heads/', '')
+        branch_name = ref.name.removeprefix('refs/heads/')
 
         # Get or create branch
         branch_id = self.vcs_repo.get_or_create_branch(self.project_id, branch_name)
@@ -565,50 +392,23 @@ class GitHistoryImporter:
         # Update branch to point to correct commit
         commit = self.vcs_repo.get_commit_by_hash(self.project_id, ref.commit_hash)
 
-        if commit:
-            # HEAD update uses CAS for consistency with the Phase C
-            # publish_session_head + cli/commands/vcs.py:517 patterns.
-            # Import is normally single-writer per project (concurrent
-            # imports would be user error), so on a lost race we log
-            # and force the imported value anyway -- git import is
-            # authoritative for its ref.
-            prev = self.vcs_repo.query_one(
-                "SELECT head_commit_id FROM vcs_branches WHERE id = ?",
-                (branch_id,),
-            )
-            prev_head = prev['head_commit_id'] if prev else None
-            from db_utils import get_connection
-            cur = get_connection().execute(
-                "UPDATE vcs_branches SET head_commit_id = ? "
-                "WHERE id = ? AND head_commit_id IS ?",
-                (commit['id'], branch_id, prev_head),
-            )
-            if cur.rowcount == 0:
-                logger.warning(
-                    f"vcs_branches.head_commit_id for branch {branch_id} "
-                    f"advanced concurrently during import; forcing to "
-                    f"imported ref {commit['commit_hash'][:8]}"
-                )
-                self.vcs_repo.execute(
-                    "UPDATE vcs_branches SET head_commit_id = ? WHERE id = ?",
-                    (commit['id'], branch_id),
-                    commit=False,
-                )
+        if not commit:
+            raise ValueError(f"Missing target {ref.commit_hash}")
+        self.vcs_repo.execute("""
+            UPDATE vcs_branches SET head_commit_id = ?
+            WHERE id = ? AND head_commit_id IS NOT ?
+        """, (commit['id'], branch_id, commit['id']), commit=False)
 
     def _import_tag(self, ref: GitRef):
-        """Import a tag reference"""
-        tag_name = ref.name.replace('refs/tags/', '')
-
-        # Get commit
         commit = self.vcs_repo.get_commit_by_hash(self.project_id, ref.commit_hash)
-
-        if commit:
-            # Store tag (assuming vcs_tags table exists)
-            self.vcs_repo.execute("""
-                INSERT OR REPLACE INTO vcs_tags
-                (project_id, tag_name, commit_id)
-                VALUES (?, ?, ?)
-            """, (self.project_id, tag_name, commit['id']), commit=False)
+        if not commit:
+            raise ValueError(f"Missing target {ref.commit_hash}")
+        self.vcs_repo.execute("""
+            INSERT INTO vcs_tags (project_id, tag_name, commit_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(project_id, tag_name) DO UPDATE SET commit_id = excluded.commit_id
+            WHERE vcs_tags.commit_id != excluded.commit_id
+        """, (self.project_id, ref.name.removeprefix('refs/tags/'), commit['id']), commit=False)
 
     def _get_file_type_id(self, file_path: str, is_binary: bool = False) -> int:
         """Resolve a file type id for a path. Never returns None.

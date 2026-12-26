@@ -3177,50 +3177,17 @@ class VCSCommands(Command):
             importer = GitHistoryImporter(args.project, str(repo_path))
             stats = importer.import_full_history(branch=args.branch)
 
-            # Banner reflects the outcome. It used to be an unconditional
-            # ✅ printed before the counters were even read.
             if stats.get('files_failed') or stats['errors']:
-                print(f"\n⚠️  Git history import INCOMPLETE")
-            else:
-                print(f"\n✅ Git history import complete!")
+                print(f"✗ Git history import rolled back. No changes saved. "
+                      f"Failed files: {stats['files_failed']}, errors: {stats['errors']}. "
+                      "Fix the reported cause and retry.", file=sys.stderr)
+                return 1
+
+            print("\n✅ Git history import complete!")
             print(f"   Commits imported: {stats['commits_imported']}")
             print(f"   Branches imported: {stats['branches_imported']}")
             print(f"   Tags imported: {stats['tags_imported']}")
             print(f"   Files versioned: {stats.get('files_versioned', 0)}")
-
-            if stats['errors'] > 0:
-                print(f"   ⚠️  Errors: {stats['errors']}")
-
-            # A per-file loss is a partial import, and it used to exit 0
-            # with a ✅ banner. `vcs import-history oeisgame` reported
-            # success on 2026-12-23 having dropped ~20 paths, so the
-            # damage was found by reading the database instead. Anything
-            # that leaves the project a subset of git is a failure, even
-            # when every commit row was written.
-            files_failed = stats.get('files_failed', 0)
-            if files_failed:
-                print(f"   ✗ Files FAILED: {files_failed} — the project is "
-                      f"NOT a faithful copy of git", file=sys.stderr)
-                print(f"     Paths are listed above; they are absent or "
-                      f"contentless in the database.", file=sys.stderr)
-                # NOT "just re-run": import-history is not idempotent.
-                # `vcs_commits.commit_hash` is globally UNIQUE (schema.sql
-                # :2691, not scoped by project), so a second run collides
-                # on every commit it already wrote and reports one
-                # per-commit error each. Measured: re-importing a repo
-                # whose 39 commits were already in the database gave 38
-                # errors and 1 commit imported. Saying "re-run" here
-                # would send the reader into that wall.
-                print(f"     Re-running will NOT backfill these: commit "
-                      f"rows already written collide on a global UNIQUE "
-                      f"(vcs_commits.commit_hash).", file=sys.stderr)
-                print(f"     Fix the cause, then remove this project's "
-                      f"imported commits before re-importing.",
-                      file=sys.stderr)
-                return 1
-
-            if stats['errors'] > 0:
-                return 1
 
             return 0
 

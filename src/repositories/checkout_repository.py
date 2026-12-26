@@ -923,6 +923,12 @@ class CheckoutRepository(BaseRepository):
         out left `last_hash` NULL for exactly those paths and called
         every one of them work, which is how the first attempt at this
         guard still let six `file set` files be re-added.
+
+        Only status='deleted' counts as a tombstone. 'archived' is what
+        import-history gives a path it knows only from git history; nobody
+        deleted it here, so bytes matching its last commit are a live file
+        this database has not recorded yet, not debris.
+
         Both sentinels are excluded because either would compare against
         a disk hash and never match: 'DELETED' (569 rows) and empty (29).
         """
@@ -946,7 +952,7 @@ class CheckoutRepository(BaseRepository):
                                    vfs.commit_id DESC LIMIT 1
                        ) AS last_hash
                   FROM project_files pf
-                 WHERE pf.project_id = ? AND pf.status <> 'active'
+                 WHERE pf.project_id = ? AND pf.status = 'deleted'
                    AND pf.file_path IN ({marks})
             """, (project_id, *untracked))
         except Exception as e:
