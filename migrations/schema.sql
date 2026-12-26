@@ -676,6 +676,19 @@ CREATE TABLE IF NOT EXISTS commit_hash_migration_137 (
     kind       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS commit_hash_migration_169 (
+    commit_id  INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL,
+    old_hash   TEXT NOT NULL,
+    new_hash   TEXT NOT NULL,
+    -- 'git-sha'  the only kind here. 126 fixed the same column and left
+    --            the writer intact, so the next `vcs import-history`
+    --            put raw 40-char lowercase SHAs back; these are those
+    --            rows. The SHA is not discarded -- it moves to
+    --            git_commit_hash, as in 126.
+    kind       TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS config_checkouts (
     id INTEGER PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

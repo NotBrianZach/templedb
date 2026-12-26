@@ -642,6 +642,7 @@ class VCSCommands(Command):
     # first. Each keeps old_hash -> new_hash precisely so a stale
     # citation stays answerable; this is the one reader that uses them.
     _HASH_MIGRATION_TABLES = (
+        ('169', 'commit_hash_migration_169'),
         ('137', 'commit_hash_migration_137'),
         ('126', 'commit_hash_migration_126'),
     )

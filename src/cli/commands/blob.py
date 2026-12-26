@@ -413,6 +413,8 @@ class BlobCommands(Command):
         ('commit_hash_migration_126', 'new_hash'),         # 262, 0
         ('commit_hash_migration_137', 'old_hash'),         # 81, 0
         ('commit_hash_migration_137', 'new_hash'),         # 81, 0
+        ('commit_hash_migration_169', 'old_hash'),         # 38, 0
+        ('commit_hash_migration_169', 'new_hash'),         # 38, 0
 
         # Nix identifiers.
         ('nix_store_paths',           'store_hash'),       # 14857, 0
