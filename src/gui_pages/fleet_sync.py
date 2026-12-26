@@ -124,6 +124,7 @@ def fleet_sync_page():
         st = r["last_status"] or "?"
         col = ("#4a9a6a" if st == "ok"
                else "#e94560" if st == "drift"
+               else "#606080" if st == "no_baseline"
                else "#e0c060")
         recon_rows.append([
             f'<strong>{html.escape(r["machine_name"])}</strong>',

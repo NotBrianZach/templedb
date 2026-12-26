@@ -744,6 +744,7 @@ def summary_page():
         st = m['last_status'] or '?'
         cls = ('ok' if st == 'ok'
                else 'err' if st == 'drift'
+               else 'muted' if st == 'no_baseline'
                else 'warn')
         machine_rows += (
             f'<tr>'
@@ -775,6 +776,7 @@ def summary_page():
   .pill-ok {{ background: rgba(127, 214, 160, 0.15); color: var(--pos); }}
   .pill-warn {{ background: rgba(224, 192, 96, 0.15); color: var(--warn); }}
   .pill-err {{ background: rgba(233, 112, 112, 0.15); color: var(--neg); }}
+  .pill-muted {{ background: rgba(128, 128, 128, 0.15); color: var(--muted); }}
   .card {{
     background: var(--panel); border: 1px solid var(--border);
     padding: 1rem 1.2rem; border-radius: 6px; margin-bottom: 1.2rem;

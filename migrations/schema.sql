@@ -2096,7 +2096,8 @@ CREATE TABLE IF NOT EXISTS reconcile_runs (
     -- Outcome
     status            TEXT NOT NULL DEFAULT 'ok'
                         CHECK (status IN
-                            ('ok', 'drift', 'unreachable', 'error')),
+                            ('ok', 'drift', 'unreachable', 'error',
+                             'no_baseline')),
 
     -- SSH exit code if we got one (NULL = SSH didn't run or failed
     -- before returning). Handy for triaging "keys wrong" vs

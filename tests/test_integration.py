@@ -844,6 +844,55 @@ class TestReconcile:
         details = json.loads(row['drift_details_json'])
         assert 'toplevel' in details
 
+    def _probe_status(self, env, name):
+        conn = sqlite3.connect(env["db_path"])
+        try:
+            return conn.execute(
+                """SELECT status FROM reconcile_runs
+                    WHERE machine_name = ? ORDER BY id DESC LIMIT 1""",
+                (name,)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_reachable_without_a_baseline_is_not_an_error(
+            self, populated_env, monkeypatch, capsys):
+        from cli.commands.reconcile import ReconcileCommands
+        import argparse
+        self._seed_machine_and_gen(
+            populated_env, toplevel_on_db='/nix/store/aaa-sys')
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute("DELETE FROM nix_generations")
+        conn.commit()
+        conn.close()
+        self._mock_ssh(monkeypatch,
+                       stdout='/nix/store/aaa-sys\n24.11\nboot-abc\n')
+        rc = ReconcileCommands().machine(argparse.Namespace(
+            name='reconHost', verbose=False))
+        assert rc == 0
+        assert self._probe_status(populated_env, 'reconHost') == 'no_baseline'
+        assert 'reachable' in capsys.readouterr().out
+
+    def test_an_alias_of_this_host_uses_this_hosts_baseline(
+            self, populated_env, monkeypatch):
+        """A row whose target is localhost has no generations under its
+        own name; the host that answers does."""
+        from cli.commands.reconcile import ReconcileCommands
+        import argparse
+        import os
+        self._seed_machine_and_gen(
+            populated_env, toplevel_on_db='/nix/store/aaa-sys')
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute("UPDATE fleet_machines SET target_host = 'localhost'")
+        conn.execute("UPDATE nix_generations SET machine_name = ?",
+                     (os.uname().nodename,))
+        conn.commit()
+        conn.close()
+        self._mock_ssh(monkeypatch,
+                       stdout='/nix/store/aaa-sys\n24.11\nboot-abc\n')
+        ReconcileCommands().machine(argparse.Namespace(
+            name='reconHost', verbose=False))
+        assert self._probe_status(populated_env, 'reconHost') == 'ok'
+
     def test_reconcile_history_prints(self, populated_env,
                                        monkeypatch, capsys):
         from cli.commands.reconcile import ReconcileCommands

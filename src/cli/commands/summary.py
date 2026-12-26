@@ -253,13 +253,18 @@ class SummaryCommand(Command):
                                           threshold_hours=168)
                 col = ('green' if m['last_status'] == 'ok'
                        else 'red' if m['last_status'] == 'drift'
+                       else 'muted' if m['last_status'] == 'no_baseline'
                        else 'yellow')
                 marker = ('✓' if m['last_status'] == 'ok'
                           else '✗' if m['last_status'] == 'drift'
+                          else '·' if m['last_status'] == 'no_baseline'
                           else '?')
+                label = ('reachable, no baseline'
+                         if m['last_status'] == 'no_baseline'
+                         else m['last_status'] or '?')
                 print(f"  {_c(marker, col)} {m['machine_name']:<20} "
                       f"last {age_hint[0]:<14} "
-                      f"{_c(m['last_status'] or '?', col)}")
+                      f"{_c(label, col)}")
             if undeployed:
                 names = ', '.join(m['machine_name'] for m in undeployed)
                 muted_line = _c(

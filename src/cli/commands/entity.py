@@ -8250,7 +8250,7 @@ WantedBy=timers.target
         Scoped to deployed machines, matching `reconcile machine all`,
         which skips never-deployed ones because — in its own words —
         there is no baseline to diff against and the probe would just
-        fail with 'no DB record for this machine'. Unscoped, this
+        record 'no_baseline'. Unscoped, this
         invariant demanded a weekly SSH probe of every row ever added to
         the table and named a remedy whose default behaviour declines to
         do it: on 2026-10-03 all 5 issues it reported were machines with

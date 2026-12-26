@@ -75,8 +75,8 @@ class ReconcileCommands(Command):
 
         Skips machines with `last_deployed_at IS NULL` — those have
         never had a nix_generations row recorded, so there's no
-        baseline to diff against and the probe would just fail with
-        'no DB record for this machine'. Set --include-undeployed
+        baseline to diff against and the probe would only report
+        'no_baseline'. Set --include-undeployed
         to override (useful once, when onboarding a machine)."""
         from db_utils import query_all
         include_undeployed = getattr(args, 'include_undeployed', False)
@@ -212,6 +212,11 @@ class ReconcileCommands(Command):
             return 2
         machine_toplevel, machine_nixos, machine_bootid = lines[:3]
 
+        # Generations are recorded under the host's own name. A fleet row
+        # that is merely another name for this host ("localhost",
+        # "bza-localhost") has none of its own and never will, so look up
+        # the machine that actually answered.
+        baseline_name = os.uname().nodename if is_self else machine_name
         db = query_one(
             """SELECT generation_number, toplevel_path,
                       nixos_version, boot_id, switched_at
@@ -220,13 +225,18 @@ class ReconcileCommands(Command):
                   AND switch_success = 1
                 ORDER BY switched_at DESC
                 LIMIT 1""",
-            (machine_name,),
+            (baseline_name,),
         )
         if not db:
-            print(f"  ? {machine_name:<20} "
-                  f"no DB generation records — first probe?")
-            self._record_run(machine_name, 'error', 0, None,
-                             'no DB record for this machine', elapsed)
+            # Not an error: the machine answered. generation scanning is
+            # local-only, so a remote host has nothing to be compared
+            # with, and recording that as 'error' made a healthy host
+            # indistinguishable from a broken probe (migration 170).
+            print(f"  · {machine_name:<20} "
+                  f"reachable; no recorded generation to compare "
+                  f"({machine_nixos})")
+            self._record_run(machine_name, 'no_baseline', 0, None,
+                             'reachable; no recorded generation', elapsed)
             return 0
 
         drift = []
@@ -686,7 +696,8 @@ WantedBy=timers.target
                   "`templedb reconcile machine <name>`)")
             return 0
         marker = {'ok': '✓', 'drift': '✗',
-                  'unreachable': '?', 'error': '!'}
+                  'unreachable': '?', 'error': '!',
+                  'no_baseline': '·'}
         for r in rows:
             m = marker.get(r['status'], '?')
             dur = f"{r['duration_ms']}ms" if r['duration_ms'] else ""
@@ -722,7 +733,8 @@ def register(cli):
                             '(persistence from migration 095)')
     h.add_argument('--machine', help='Filter by machine_name')
     h.add_argument('--status',
-                   choices=['ok', 'drift', 'unreachable', 'error'],
+                   choices=['ok', 'drift', 'unreachable', 'error',
+                            'no_baseline'],
                    help='Filter by status')
     h.add_argument('--limit', default=30,
                    help='Max rows (default 30)')
