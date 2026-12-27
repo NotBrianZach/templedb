@@ -713,6 +713,38 @@ def merge_section_entry(session_id, section, entry_id, updates):
     return upsert_section_entry(session_id, section, entry_id, existing)
 
 
+def set_todo_done(session_id, entry_id, done=True):
+    """Close (or reopen) one existing todo on the user's behalf.
+
+    Returns 'changed', 'unchanged', or 'missing'. Unlike
+    `merge_section_entry`, a wrong id is reported and never creates a
+    row: the ids here are typed or read from a file, not handed out by
+    the call that made the entry.
+
+    A close is announced both ways: a pending event updates the session's
+    Emacs buffer if it is open, and the user-edit log tells the agent on
+    its next turn that the user did this.
+    """
+    row = query_one(
+        """SELECT entry_json FROM agent_session_sections
+            WHERE session_id = ? AND section = 'todo' AND entry_id = ?""",
+        (session_id, entry_id),
+    )
+    if not row:
+        return "missing"
+    before = json.loads(row["entry_json"])
+    if bool(before.get("done")) == done:
+        return "unchanged"
+    merge_section_entry(session_id, "todo", entry_id, {"done": done})
+    if done:
+        create_pending_event(session_id, "agent.section.todo.done",
+                             {"id": entry_id})
+        log_user_edit(session_id, "todo", entry_id, "marked_done", before)
+    else:
+        log_user_edit(session_id, "todo", entry_id, "edited", before)
+    return "changed"
+
+
 def remove_section_entry(session_id, section, entry_id):
     """Delete a single entry. Returns rows affected.
 

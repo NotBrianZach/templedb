@@ -1543,6 +1543,38 @@ class AgentCommands(Command):
         print(f"disabled task {task['id']} ({task['name']})")
         return 0
 
+    def todo_done(self, args):
+        """Mark agent todos done, in any session."""
+        from agent import store as _store
+
+        refs = list(args.refs)
+        if args.stdin:
+            refs += sys.stdin.read().split()
+        if not refs:
+            print("error: no todos — pass SESSION/ENTRY refs or --stdin",
+                  file=sys.stderr)
+            return 1
+        # Parse everything before writing anything, so a malformed list
+        # does not end up half applied.
+        parsed = []
+        for ref in refs:
+            session, _, entry = ref.partition("/")
+            if not session.isdecimal() or not entry:
+                print(f"error: {ref!r} is not SESSION/ENTRY", file=sys.stderr)
+                return 1
+            parsed.append((int(session), entry))
+
+        counts = {"changed": 0, "unchanged": 0, "missing": 0}
+        for session, entry in parsed:
+            outcome = _store.set_todo_done(session, entry, done=not args.undo)
+            counts[outcome] += 1
+            if outcome == "missing":
+                print(f"error: no todo {session}/{entry}", file=sys.stderr)
+        state = "reopened" if args.undo else "marked done"
+        print(f"{counts['changed']} {state}, "
+              f"{counts['unchanged']} already so, {counts['missing']} not found")
+        return 1 if counts["missing"] else 0
+
     def tick(self, args):
         """Claim and run every due task. The scheduler's entry point.
 
@@ -2331,6 +2363,21 @@ def register_agent_commands(subparsers, cli):
 
     # bare `ai agent task` → list
     cli.commands['ai.agent.task'] = cmd.task_list
+
+    # todo — close agent todos from outside the session that wrote them
+    todo_parser = agent_sub.add_parser(
+        'todo', help='Close todos agents recorded, in any session')
+    todo_sub = todo_parser.add_subparsers(dest='todo_subcommand',
+                                          required=True)
+    todo_done_p = todo_sub.add_parser('done', help='Mark todos done')
+    todo_done_p.add_argument('refs', nargs='*', metavar='SESSION/ENTRY',
+                             help='Todo to close, e.g. 1229/245bab3506c6')
+    todo_done_p.add_argument('--stdin', action='store_true',
+                             help='Also read whitespace-separated refs '
+                                  'from stdin')
+    todo_done_p.add_argument('--undo', action='store_true',
+                             help='Reopen instead of closing')
+    cli.commands['ai.agent.todo.done'] = cmd.todo_done
 
     # tick — what the systemd timer calls
     tick_parser = agent_sub.add_parser(

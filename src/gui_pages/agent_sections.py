@@ -13,7 +13,7 @@ agent ever wrote about bza" or "what open todos are still open."
 Route:
   GET /agent-sections     Filterable by section type and session.
 
-Read-only — user can flip a todo to done via `templedb agent-todo done`
+Read-only — user can flip a todo to done via `templedb ai agent todo done`
 CLI (or in Emacs); no write path from the GUI yet.
 """
 import html

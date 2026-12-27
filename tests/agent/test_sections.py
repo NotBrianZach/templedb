@@ -218,5 +218,66 @@ class TestUserEditsReverseChannel(unittest.TestCase):
         self.assertEqual(1, len(unconsumed_user_edits(s2)))
 
 
+class TestTodoDone(unittest.TestCase):
+    """Closing todos from outside their session (`ai agent todo done`)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.db_path = setup_test_db()
+
+    @classmethod
+    def tearDownClass(cls):
+        teardown_test_db()
+
+    def _todo(self, entry_id="t1"):
+        from agent.store import create_session, upsert_section_entry
+        sid = create_session('fake')['id']
+        upsert_section_entry(sid, "todo", entry_id,
+                             {"text": "x", "priority": "high", "done": False})
+        return sid
+
+    def _run(self, *refs, undo=False):
+        from argparse import Namespace
+        from cli.commands.agent import AgentCommands
+        cmd = AgentCommands.__new__(AgentCommands)
+        return cmd.todo_done(Namespace(refs=refs, stdin=False, undo=undo))
+
+    def test_done_keeps_the_entry_and_tells_both_sides(self):
+        from agent.store import (get_sections, unconsumed_user_edits,
+                                 undispatched_pending_events_for_session)
+        sid = self._todo()
+        self.assertEqual(0, self._run(f"{sid}/t1"))
+        todo = get_sections(sid)["todo"][0]
+        self.assertTrue(todo["done"])
+        self.assertEqual(("x", "high"), (todo["text"], todo["priority"]))
+        events = undispatched_pending_events_for_session(sid)
+        self.assertEqual(["agent.section.todo.done"],
+                         [e["event_type"] for e in events])
+        self.assertEqual(["marked_done"],
+                         [e["action"] for e in unconsumed_user_edits(sid)])
+        # Repeating it is harmless and announces nothing new.
+        self.assertEqual(0, self._run(f"{sid}/t1"))
+        self.assertEqual(1, len(unconsumed_user_edits(sid)))
+
+    def test_undo_reopens(self):
+        from agent.store import get_sections
+        sid = self._todo()
+        self._run(f"{sid}/t1")
+        self.assertEqual(0, self._run(f"{sid}/t1", undo=True))
+        self.assertFalse(get_sections(sid)["todo"][0]["done"])
+
+    def test_unknown_id_fails_and_creates_nothing(self):
+        from agent.store import get_sections
+        sid = self._todo()
+        self.assertEqual(1, self._run(f"{sid}/nope"))
+        self.assertEqual(["t1"], [t["id"] for t in get_sections(sid)["todo"]])
+
+    def test_malformed_ref_stops_before_any_write(self):
+        from agent.store import get_sections
+        sid = self._todo()
+        self.assertEqual(1, self._run(f"{sid}/t1", "t1"))
+        self.assertFalse(get_sections(sid)["todo"][0]["done"])
+
+
 if __name__ == '__main__':
     unittest.main()
