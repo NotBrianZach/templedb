@@ -854,6 +854,14 @@ send time, so that one openrouter buffer on a cheap model and another on
 an expensive one can coexist — which is the main thing anyone wants a
 470-model provider for.")
 (defvar-local templedb-agent--process nil "Agent serve process.")
+(defvar-local templedb-agent--stderr-buffer nil
+  "Hidden buffer holding this agent process's stderr.")
+(defvar-local templedb-agent--run-active nil
+  "Non-nil while this buffer's own process is executing a run.
+Unlike `templedb-agent--status', never set from the DB, which can say
+\"running\" about a run some other process owns.")
+(defvar-local templedb-agent--closing nil
+  "Non-nil once the user asked to close the session, run or no run.")
 (defvar-local templedb-agent--request-id 0 "Request ID counter.")
 (defvar-local templedb-agent--pending-requests nil "Pending (id . callback) alist.")
 (defvar-local templedb-agent--partial-line "" "Incomplete JSON line.")
@@ -879,6 +887,12 @@ project's repo path.")
   "Start the agent serve process."
   (when (and templedb-agent--process (process-live-p templedb-agent--process))
     (delete-process templedb-agent--process))
+  ;; Replies owed by the old process will never come.
+  (setq templedb-agent--pending-requests nil
+        templedb-agent--partial-line ""
+        templedb-agent--run-active nil)
+  (when (buffer-live-p templedb-agent--stderr-buffer)
+    (kill-buffer templedb-agent--stderr-buffer))
   (let ((process-environment
          (append '("PYTHONDONTWRITEBYTECODE=1")
                  ;; Must be on the serve process: the agent's Bash calls are
@@ -892,7 +906,10 @@ project's repo path.")
                                  templedb-agent--vcs-session-id)))
                  process-environment))
         (buf (current-buffer))
-        (stderr-buf (get-buffer-create "*temple-agent-stderr*")))
+        ;; One per agent: a shared buffer reported whichever agent failed
+        ;; first as the reason every later one ended.
+        (stderr-buf (generate-new-buffer " *temple-agent-stderr*")))
+    (setq templedb-agent--stderr-buffer stderr-buf)
     (setq templedb-agent--process
           (make-process
            :name (format "temple-agent-%s" (or templedb-agent--session-id "new"))
@@ -904,12 +921,37 @@ project's repo path.")
            :filter (lambda (proc output)
                      (templedb-agent--process-filter buf proc output))
            :sentinel (lambda (proc event)
-                       (templedb-agent--process-sentinel buf proc event)))))
+                       (templedb-agent--process-sentinel buf proc event))))
+    (process-put templedb-agent--process 'stderr-buffer stderr-buf)
+    (when-let ((pipe (get-buffer-process stderr-buf)))
+      (set-process-query-on-exit-flag pipe nil)))
   templedb-agent--process)
 
-(defun templedb-agent--process-filter (agent-buf _proc output)
+(defun templedb-agent--linger-filter (proc output)
+  "Read OUTPUT from PROC, whose buffer was killed mid-run.
+Close PROC's stdin, which makes it exit, once the run has finished."
+  (let* ((lines (split-string (concat (process-get proc 'partial) output) "\n"))
+         (linger (process-get proc 'linger)))
+    (process-put proc 'partial (car (last lines)))
+    (dolist (line (butlast lines))
+      (cond
+       ((and (consp linger) (string-match "\\`{\"id\": \\([0-9]+\\)" line))
+        (setq linger (or (delete (string-to-number (match-string 1 line)) linger)
+                         'done)))
+       ((and (eq linger t)
+             (string-match-p "\\`{\"method\": \"event\"" line)
+             (string-match-p
+              "\"type\": \"run\\.\\(completed\\|failed\\|interrupted\\)\"" line))
+        (setq linger 'done))))
+    (process-put proc 'linger linger)
+    (when (and (eq linger 'done) (process-live-p proc))
+      (process-send-eof proc))))
+
+(defun templedb-agent--process-filter (agent-buf proc output)
   "Handle output from the agent process, parsing JSON lines."
-  (when (buffer-live-p agent-buf)
+  (if (not (buffer-live-p agent-buf))
+      (when (process-get proc 'linger)
+        (templedb-agent--linger-filter proc output))
     (with-current-buffer agent-buf
       (setq templedb-agent--partial-line
             (concat templedb-agent--partial-line output))
@@ -925,24 +967,43 @@ project's repo path.")
                 (error
                  (message "Temple Agent: JSON parse error: %s" err))))))))))
 
-(defun templedb-agent--process-sentinel (agent-buf _proc event)
-  "Handle process exit."
-  (when (buffer-live-p agent-buf)
-    (with-current-buffer agent-buf
-      (when (string-match-p "\\(finished\\|exited\\|killed\\)" event)
-        (setq templedb-agent--process nil)
-        (let ((stderr (when-let ((sb (get-buffer "*temple-agent-stderr*")))
-                        (with-current-buffer sb (string-trim (buffer-string))))))
-          (templedb-agent--set-now
-           (if (and stderr (not (string-empty-p stderr)))
-               (format "Process ended: %s" (car (split-string stderr "\n")))
-             (format "Process ended (%s)" (string-trim event))))
-          (templedb-agent--set-status "interrupted"))))))
+(defun templedb-agent--process-sentinel (agent-buf proc event)
+  "Handle exit of PROC, the process AGENT-BUF started.
+Ignored for the buffer's state unless PROC is still its current process:
+sentinels run late, and a replaced process's exit used to clear the
+handle on its replacement, orphaning it."
+  (unless (process-live-p proc)
+    (when (buffer-live-p (process-buffer proc))
+      (kill-buffer (process-buffer proc)))
+    (if (not (buffer-live-p agent-buf))
+        (let ((sb (process-get proc 'stderr-buffer)))
+          (when (buffer-live-p sb) (kill-buffer sb)))
+      (with-current-buffer agent-buf
+        (when (eq proc templedb-agent--process)
+          (setq templedb-agent--process nil
+                templedb-agent--pending-requests nil
+                templedb-agent--run-active nil)
+          (templedb-agent--stop-timer)
+          (let ((stderr (when (buffer-live-p templedb-agent--stderr-buffer)
+                          (with-current-buffer templedb-agent--stderr-buffer
+                            (string-trim (buffer-string))))))
+            (templedb-agent--set-now
+             (if (and stderr (not (string-empty-p stderr)))
+                 (format "Process ended: %s"
+                         (car (last (split-string stderr "\n"))))
+               (format "Process ended (%s)" (string-trim event))))
+            (templedb-agent--set-status "interrupted")))))))
 
 (defun templedb-agent--send (method params &optional callback)
   "Send a JSON-lines request to the agent process."
   (unless (and templedb-agent--process (process-live-p templedb-agent--process))
-    (templedb-agent--start-process))
+    (templedb-agent--start-process)
+    ;; A new process has not opened this session, and refuses messages for
+    ;; one it has not opened ("No provider for session N").
+    (when (and templedb-agent--session-id
+               (not (member method '("session.open" "session.create"))))
+      (templedb-agent--send
+       "session.open" `((session_id . ,templedb-agent--session-id)))))
   (cl-incf templedb-agent--request-id)
   (let ((id templedb-agent--request-id)
         (request `((id . ,templedb-agent--request-id)
@@ -980,6 +1041,10 @@ project's repo path.")
   (let ((type (alist-get 'type event))
         (summary (alist-get 'summary event))
         (data (alist-get 'data event)))
+    (pcase type
+      ("run.started" (setq templedb-agent--run-active t))
+      ((or "run.completed" "run.failed" "run.interrupted")
+       (setq templedb-agent--run-active nil)))
     (pcase type
       ("run.started"
        (setq templedb-agent--run-id (alist-get 'run_id event))
@@ -1146,6 +1211,28 @@ project's repo path.")
 (defvar templedb-agent--asks-seen (make-hash-table :test 'equal)
   "Ask ids already prompted for, so a redelivered event cannot double-prompt.")
 
+(defvar templedb-agent--ask-queue nil
+  "Prompts waiting their turn at the minibuffer, oldest first.")
+
+(defun templedb-agent--ask-enqueue (fn)
+  "Call FN from the command loop once no minibuffer is active.
+With several agents running, prompting at once stacked one agent's
+question on top of another's, or on whatever you were typing: keys went
+to the wrong prompt, and the one underneath looked hung."
+  (setq templedb-agent--ask-queue
+        (append templedb-agent--ask-queue (list fn)))
+  (run-at-time 0 nil #'templedb-agent--ask-pump))
+
+(defun templedb-agent--ask-pump ()
+  "Run the oldest queued prompt, or look again shortly if one is active."
+  (when templedb-agent--ask-queue
+    (if (> (minibuffer-depth) 0)
+        (run-at-time 0.5 nil #'templedb-agent--ask-pump)
+      (unwind-protect
+          (funcall (pop templedb-agent--ask-queue))
+        (when templedb-agent--ask-queue
+          (run-at-time 0 nil #'templedb-agent--ask-pump))))))
+
 (defun templedb-agent--handle-ask-question (data)
   "Queue the questions in DATA to be asked from the command loop.
 
@@ -1173,9 +1260,11 @@ the prompt to the top-level event loop, where blocking is legal."
        (mapconcat (lambda (q)
                     (format "Q: %s" (alist-get 'question q)))
                   questions "\n"))
+      (when (> (minibuffer-depth) 0)
+        (message "Temple Agent: %s is asking; it will prompt when this minibuffer closes"
+                 (buffer-name)))
       (let ((buf (current-buffer)))
-        (run-at-time
-         0 nil
+        (templedb-agent--ask-enqueue
          (lambda ()
            ;; Claim the id HERE, not before scheduling this timer.
            ;;
@@ -1240,8 +1329,30 @@ prompt was missed -- was the one showing bare labels."
               (unless (or (null desc) (string-empty-p desc))
                 (concat "  " desc)))))))
 
+(defconst templedb-agent--ask-done "[done]"
+  "Candidate that ends a multi-select question.")
+
+(defun templedb-agent--ask-read-several (prompt labels)
+  "Read one or more of LABELS for PROMPT, one at a time, as a list.
+Not `completing-read-multiple': it splits the input on commas, so a label
+containing one could be selected but never accepted."
+  (let ((picked (list (completing-read prompt labels nil t))) next)
+    (while (and (setq labels (remove (car picked) labels))
+                (not (equal (setq next (completing-read
+                                        (format "%s(%d picked) " prompt
+                                                (length picked))
+                                        (cons templedb-agent--ask-done labels)
+                                        nil t))
+                            templedb-agent--ask-done)))
+      (push next picked))
+    (nreverse picked)))
+
 (defun templedb-agent--ask-read-choice (prompt options &optional multi)
   "Read one of OPTIONS for PROMPT, or free text when OPTIONS is empty.
+Read several, as a list, when MULTI is t. Only t counts: MULTI comes from
+JSON, whose false arrives as the non-nil `:json-false'. Testing it for
+non-nil sent single-choice questions to the multi-select prompt, which
+refused every option with a comma in it.
 
 REQUIRE-MATCH is t whenever there are options, deliberately and in both
 callers. An options list is a closed set the agent branches on, so an
@@ -1258,8 +1369,8 @@ genuinely open questions."
     (if (null options)
         (read-string prompt)
       (let ((labels (mapcar #'templedb-agent--ask-option-label options)))
-        (if multi
-            (completing-read-multiple prompt labels nil t)
+        (if (eq multi t)
+            (templedb-agent--ask-read-several prompt labels)
           (completing-read prompt labels nil t))))))
 
 (defun templedb-agent--ask-questions (ask-id questions)
@@ -1272,7 +1383,12 @@ Must be called from the command loop, never from a process filter."
           (let* ((question-text (alist-get 'question q))
                  (options (append (alist-get 'options q) nil))
                  (choice (templedb-agent--ask-read-choice
-                          (templedb-agent--ask-prompt question-text)
+                          ;; Say who is asking: it may not be the agent
+                          ;; on screen.
+                          (format "[%s #%s] %s"
+                                  (or templedb-agent--project "agent")
+                                  (or templedb-agent--session-id "?")
+                                  (templedb-agent--ask-prompt question-text))
                           options
                           (alist-get 'multiSelect q))))
             (push (cons question-text choice) answers)))
@@ -1986,6 +2102,9 @@ output blobs are not persisted per event, so we can't reproduce them."
   (let ((text (templedb-agent--get-prompt-text)))
     (when (or (null text) (string-empty-p text))
       (user-error "No message to send. Type in the Next Prompt section"))
+    ;; Before anything clears the prompt, so the text survives.
+    (unless templedb-agent--session-id
+      (user-error "Session is still starting; try again in a moment"))
     ;; Auto-set goal from first message
     (templedb-agent--auto-goal-from-message text)
     ;; The server auto-titles from this same message. Derive it here too,
@@ -2028,7 +2147,8 @@ output blobs are not persisted per event, so we can't reproduce them."
   (interactive)
   (templedb-agent--send
    "run.resume"
-   `((session_id . ,templedb-agent--session-id))
+   `((session_id . ,templedb-agent--session-id)
+     (context . ,(templedb-agent--build-context-payload)))
    (lambda (_result) nil)))
 
 (defcustom templedb-agent-checkout-path
@@ -2077,7 +2197,9 @@ Bound to \\[templedb-agent-reload-from-checkout] in
   (templedb-agent--send
    "message.send"
    `((session_id . ,templedb-agent--session-id)
-     (content . ,(format "[Guidance] %s" guidance)))
+     (content . ,(format "[Guidance] %s" guidance))
+     ;; Carries the permission mode; without it plan mode was dropped.
+     (context . ,(templedb-agent--build-context-payload)))
    (lambda (_result) nil)))
 
 (defun templedb-agent-slash (command)
@@ -2102,14 +2224,17 @@ Bound to \\[templedb-agent-reload-from-checkout] in
   (message "Permission mode: %s" mode))
 
 (defun templedb-agent-plan-mode ()
-  "Toggle plan mode (read-only, no edits)."
+  "Toggle plan mode, from the next message on, in every agent buffer.
+The file-editing tools are blocked. Shell commands are not: Claude is
+told not to change anything with them, but nothing stops it.  Verified
+against the CLI on 2026-12-26."
   (interactive)
   (if (equal templedb-agent-permission-mode "plan")
       (progn
         (setq templedb-agent-permission-mode "bypassPermissions")
         (message "Plan mode OFF (full permissions)"))
     (setq templedb-agent-permission-mode "plan")
-    (message "Plan mode ON (read-only)")))
+    (message "Plan mode ON (file edits blocked; shell commands only discouraged)")))
 
 (defconst templedb-agent--claude-models '("sonnet" "opus" "haiku")
   "Model aliases the `claude' CLI accepts.")
@@ -2503,37 +2628,25 @@ on screen."
           (nreverse slugs)))
     (error nil)))
 
-(defun templedb-agent--wait-then-check-or-create (buf project &optional attempts)
-  "Wait for process, then check for existing session or create new one."
-  (let ((n (or attempts 0)))
-    (if (and (buffer-live-p buf)
-             (with-current-buffer buf
-               (and templedb-agent--process
-                    (process-live-p templedb-agent--process))))
-        (with-current-buffer buf
-          (templedb-agent--send
-           "session.last"
-           `((project . ,project))
-           (lambda (result)
-             (when (buffer-live-p buf)
-               (with-current-buffer buf
-                 (if (and result (alist-get 'id result)
-                          (member (alist-get 'status result)
-                                  '("waiting" "interrupted" "running" "created")))
-                     (if (y-or-n-p
-                          (format "Resume session #%d (%s)? "
-                                  (alist-get 'id result)
-                                  (or (alist-get 'title result) "untitled")))
-                         (templedb-agent--do-open-session buf (alist-get 'id result))
-                       (templedb-agent--do-create-session buf))
-                   (templedb-agent--do-create-session buf)))))))
-      (if (< n 10)
-          (run-at-time 0.2 nil
-                       (lambda ()
-                         (templedb-agent--wait-then-check-or-create buf project (1+ n))))
-        (when (buffer-live-p buf)
-          (with-current-buffer buf
-            (templedb-agent--set-now "Failed to start agent process")))))))
+(defun templedb-agent--resume-candidate (project)
+  "Return PROJECT's most recent session worth offering to resume, or nil.
+Skips sessions already open in a buffer, sessions with a run in flight,
+and scheduled `task:' runs. The most recently updated session is
+otherwise often the agent you launched a moment ago."
+  (when-let ((rows (with-temp-buffer
+                     (when (equal 0 (call-process
+                                     templedb-agent-executable nil '(t nil) nil
+                                     "--json" "ai" "agent" "sessions"
+                                     "--project" project
+                                     "--min-msgs" "1" "--limit" "20"))
+                       (goto-char (point-min))
+                       (ignore-errors (json-read))))))
+    (cl-find-if
+     (lambda (row)
+       (and (member (alist-get 'status row) '("waiting" "interrupted"))
+            (not (string-prefix-p "task:" (or (alist-get 'title row) "")))
+            (not (templedb-agent--session-buffer (alist-get 'id row)))))
+     (append rows nil))))
 
 (defun templedb-agent--do-create-session (buf)
   "Create a new session in BUF."
@@ -2713,8 +2826,9 @@ something."
      (list project (completing-read "Model: " models nil t))))
   (templedb-agent--perspective-enter
    (templedb-agent--perspective-name project nil))
-  (let* ((buf-name (templedb-agent--buffer-name project))
-         (buf (get-buffer-create buf-name)))
+  ;; A new buffer, never an existing one: a second launch before the first
+  ;; had its id used to take over the first one's buffer.
+  (let ((buf (generate-new-buffer (templedb-agent--buffer-name project))))
     (switch-to-buffer buf)
     (templedb-agent-mode)
     (setq templedb-agent--project project)
@@ -2726,10 +2840,9 @@ something."
     (templedb-agent--render-buffer)
     (templedb-agent--set-now (format "Starting %s (no tools)..." model))
     (templedb-agent--start-process)
-    ;; Deliberately NOT `--wait-then-check-or-create': that offers to
-    ;; resume the project's most recent session, which is almost always a
-    ;; claude-code one. Resuming it here would silently ignore the model
-    ;; just chosen and hand back a different provider's conversation.
+    ;; No resume offer, unlike `templedb-agent-new': the project's most
+    ;; recent session is almost always a claude-code one. Resuming it
+    ;; here would silently ignore the model just chosen and hand back a different provider's conversation.
     (templedb-agent--wait-and-create-session buf)))
 
 (defun templedb-agent--providers ()
@@ -2774,13 +2887,35 @@ and skips the resume offer, which is usually what you want."
    (append
     (list (completing-read "Project: " (templedb-agent--project-slugs) nil nil))
     (when current-prefix-arg (templedb-agent--read-provider-and-model))))
+  ;; Offer to resume here, inside the command, and only when no provider
+  ;; or model was asked for (the old session carries its own). The offer
+  ;; used to arrive from the process filter a second or so later, by which
+  ;; time you were typing `SPC a T A n' again: SPC answered it "yes", and
+  ;; C-g left a buffer that never got a session.
+  (let ((prior (and (not (or provider model))
+                    (templedb-agent--resume-candidate project))))
+    (if (and prior
+             (y-or-n-p (format "Resume session #%d (%s)? "
+                               (alist-get 'id prior)
+                               (or (templedb-agent--clean-title
+                                    (alist-get 'title prior))
+                                   "untitled"))))
+        (templedb-agent-open (alist-get 'id prior))
+      (templedb-agent--new-session project provider model))))
+
+(defvar templedb-agent--isolation nil
+  "Let-bound (VCS-SESSION-ID . WORKSPACE) for a session being created.")
+
+(defun templedb-agent--new-session (project provider model)
+  "Create a buffer, process and session for PROJECT. Never prompts."
   ;; Enter the layout first so the buffer is born in it. The name is the
   ;; project alone for now; `--retitle-buffer' adds the id and the title
   ;; as the session acquires them.
   (templedb-agent--perspective-enter
    (templedb-agent--perspective-name project nil))
-  (let* ((buf-name (templedb-agent--buffer-name project))
-         (buf (get-buffer-create buf-name)))
+  ;; A new buffer, never an existing one: a second launch before the first
+  ;; had its id used to take over the first one's buffer.
+  (let ((buf (generate-new-buffer (templedb-agent--buffer-name project))))
     (switch-to-buffer buf)
     (templedb-agent-mode)
     (setq templedb-agent--project project)
@@ -2794,14 +2929,12 @@ and skips the resume offer, which is usually what you want."
     (templedb-agent--set-now
      (if model (format "Starting %s on %s..." templedb-agent--provider model)
        "Starting agent..."))
+    ;; Before the process starts: it inherits the vcs session id.
+    (when templedb-agent--isolation
+      (setq templedb-agent--vcs-session-id (car templedb-agent--isolation)
+            templedb-agent--workspace (cdr templedb-agent--isolation)))
     (templedb-agent--start-process)
-    ;; Check for existing session to resume -- but only when no provider
-    ;; or model was asked for. The resume offer hands back the project's
-    ;; most recent session, which carries its OWN provider and model, so
-    ;; accepting it would silently discard the choice just made.
-    (if (or provider model)
-        (templedb-agent--wait-and-create-session buf)
-      (templedb-agent--wait-then-check-or-create buf project))))
+    (templedb-agent--wait-and-create-session buf)))
 
 (defun templedb-agent--wait-and-open-session (buf session-id &optional attempts)
   "Wait for the agent process, then open a session."
@@ -2857,13 +2990,21 @@ and skips the resume offer, which is usually what you want."
 (defun templedb-agent-open (session-id)
   "Open an existing Temple Agent session by SESSION-ID."
   (interactive "nSession ID: ")
+  (if-let ((open (templedb-agent--roster-session-buffer session-id)))
+      ;; A second buffer would mean a second process on one conversation.
+      (switch-to-buffer open)
+    (templedb-agent--open-session session-id)))
+
+(defun templedb-agent--open-session (session-id)
+  "Open SESSION-ID in a buffer with a process of its own."
   ;; All we know here is the id, so the project-scoped layout cannot be
   ;; named yet — `session.open' brings the project back and
   ;; `--retitle-buffer' files the buffer then.
   (templedb-agent--perspective-enter
    (templedb-agent--perspective-name nil session-id))
   (let* ((buf-name (templedb-agent--buffer-name nil session-id))
-         (buf (get-buffer-create buf-name)))
+         (buf (or (templedb-agent--session-buffer session-id)
+                  (get-buffer-create buf-name))))
     (switch-to-buffer buf)
     (templedb-agent-mode)
     (setq templedb-agent--session-id session-id)
@@ -3562,13 +3703,10 @@ sharing another agent's tree. See `templedb-agent-dispatch-isolation'."
     ;; Dispatch must always mean NEW work.  Passing the provider explicitly
     ;; bypasses `templedb-agent-new''s resume offer, which otherwise can
     ;; inject a fleet task into an unrelated recent conversation.
-    (templedb-agent-new project templedb-agent-default-provider nil)
-    (when isolation
-      (setq templedb-agent--vcs-session-id (car isolation)
-            templedb-agent--workspace (cdr isolation))
-      ;; `templedb-agent-new' already started the process without the env
-      ;; var; restart it now that we have one to hand down.
-      (templedb-agent--start-process))
+    ;; Isolation goes in with it: restarting the process afterwards to add
+    ;; the env var threw away the `session.create' already sent to it.
+    (let ((templedb-agent--isolation isolation))
+      (templedb-agent-new project templedb-agent-default-provider nil))
     (templedb-agent--roster-dispatch-when-ready (current-buffer) text 0)
     (if isolation
         (message "Dispatching on %s — session #%d in %s"
@@ -5445,7 +5583,31 @@ Called from `templedb-agent-mode' at buffer setup."
           (run-with-idle-timer templedb-agent-autosave-idle-seconds t
                                #'templedb-agent--maybe-autosave
                                (current-buffer))))
-  (add-hook 'kill-buffer-hook #'templedb-agent-save-user-sections nil t))
+  (add-hook 'kill-buffer-hook #'templedb-agent--teardown nil t))
+
+(defun templedb-agent--teardown ()
+  "Save user sections, then let this buffer's process exit.
+On `kill-buffer-hook'. Closing stdin rather than killing lets the server
+finish the save first. Killing a buffer mid-run still leaves the run
+going, as it always has; the process now exits when the run ends instead
+of staying for the life of Emacs. `templedb-agent-close' stops the run."
+  (when templedb-agent--autosave-timer
+    (cancel-timer templedb-agent--autosave-timer))
+  (templedb-agent--stop-timer)
+  ;; Never let a failed save make the buffer unkillable.
+  (with-demoted-errors "Temple Agent: saving on kill failed: %S"
+    (templedb-agent-save-user-sections))
+  (let ((proc templedb-agent--process))
+    (when (and proc (process-live-p proc))
+      (if (and templedb-agent--run-active (not templedb-agent--closing))
+          (progn
+            (process-put proc 'partial templedb-agent--partial-line)
+            ;; `message.send' is answered only after its run, and any
+            ;; queued follow-up, is done.
+            (process-put proc 'linger
+                         (or (mapcar #'car templedb-agent--pending-requests)
+                             t)))
+        (process-send-eof proc)))))
 
 ;;;; Selected files
 
@@ -5477,15 +5639,6 @@ Prompts with completion from the project file index."
     (templedb-agent--render-context-section)
     (message "Added %s to context" file-path)))
 
-;;;; Session auto-restore
-
-(defun templedb-agent--check-existing-session (project callback)
-  "Check if PROJECT has an existing session, call CALLBACK with session or nil."
-  (templedb-agent--send
-   "session.last"
-   `((project . ,project))
-   callback))
-
 ;;;; Cleanup and debugging
 
 (defun templedb-agent-close ()
@@ -5496,14 +5649,16 @@ Prompts with completion from the project file index."
      "session.close"
      `((session_id . ,templedb-agent--session-id))
      (lambda (_result) nil)))
-  (when (and templedb-agent--process (process-live-p templedb-agent--process))
-    (delete-process templedb-agent--process))
+  ;; `templedb-agent--teardown' ends the process. Deleting it here made the
+  ;; save on `kill-buffer-hook' start another one, which nothing owned.
+  (setq templedb-agent--closing t)
   (kill-buffer))
 
 (defun templedb-agent-debug ()
   "Show debug info about the current agent session."
   (interactive)
-  (let ((info (list
+  (let ((stderr-buf templedb-agent--stderr-buffer)
+        (info (list
                (format "Session ID: %s" templedb-agent--session-id)
                (format "Status: %s" templedb-agent--status)
                (format "Provider: %s" templedb-agent--provider)
@@ -5519,8 +5674,8 @@ Prompts with completion from the project file index."
                (format "Streaming: %s"
                        (if templedb-agent--streaming-marker "yes" "no"))
                (format "Stderr: %s"
-                       (if-let ((sb (get-buffer "*temple-agent-stderr*")))
-                           (with-current-buffer sb
+                       (if (buffer-live-p templedb-agent--stderr-buffer)
+                           (with-current-buffer templedb-agent--stderr-buffer
                              (let ((s (string-trim (buffer-string))))
                                (if (string-empty-p s) "(empty)"
                                  (car (last (split-string s "\n"))))))
@@ -5531,8 +5686,8 @@ Prompts with completion from the project file index."
         (erase-buffer)
         (dolist (line info) (insert line "\n"))
         (insert "\n--- Stderr ---\n")
-        (when-let ((sb (get-buffer "*temple-agent-stderr*")))
-          (insert (with-current-buffer sb (buffer-string)))))
+        (when (buffer-live-p stderr-buf)
+          (insert (with-current-buffer stderr-buf (buffer-string)))))
       (special-mode)
       (display-buffer (current-buffer)))))
 

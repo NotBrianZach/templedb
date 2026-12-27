@@ -778,15 +778,36 @@ back a half-completed label the agent could not match."
     (should (eq (nth 2 captured) t))
     (should (equal (nth 1 captured) '("A" "B")))))
 
+(ert-deftest templedb-agent-test/ask-read-choice-json-false-is-single ()
+  "JSON false is `:json-false', which is non-nil. Commas must survive."
+  (let* ((q (json-read-from-string
+             "{\"multiSelect\":false,\"options\":[{\"label\":\"Delete, then stop\"},{\"label\":\"Keep\"}]}"))
+         (options (append (alist-get 'options q) nil)))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_p coll &optional _pred req &rest _)
+                 (should (eq req t))
+                 (should (test-completion "Delete, then stop" coll))
+                 "Delete, then stop")))
+      (should (equal (templedb-agent--ask-read-choice
+                      "Pick: " options (alist-get 'multiSelect q))
+                     "Delete, then stop")))))
+
 (ert-deftest templedb-agent-test/ask-read-choice-multi-and-free-text ()
-  "multiSelect goes to completing-read-multiple, still require-match;
+  "Multi-select reads until done, commas and all, still require-match;
 a question with no options is genuinely open and stays free text."
-  (cl-letf (((symbol-function 'completing-read-multiple)
-             (lambda (_p _c &optional _pred req &rest _)
-               (if (eq req t) '("A" "B") 'wrong-require-match))))
-    (should (equal (templedb-agent--ask-read-choice
-                    "Pick: " '(((label . "A")) ((label . "B"))) t)
-                   '("A" "B"))))
+  (let ((options '(((label . "A, first")) ((label . "B")) ((label . "C")))))
+    (dolist (case '((("A, first" "C" "[done]") . ("A, first" "C"))
+                    ;; Nothing left to pick: no pointless [done] prompt.
+                    (("A, first" "B" "C") . ("A, first" "B" "C"))))
+      (let ((replies (copy-sequence (car case))))
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (_p coll &optional _pred req &rest _)
+                     (should (eq req t))
+                     (should (member (car replies) coll))
+                     (pop replies))))
+          (should (equal (templedb-agent--ask-read-choice "Pick: " options t)
+                         (cdr case)))
+          (should (null replies))))))
   (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "free")))
     (should (equal (templedb-agent--ask-read-choice "Open: " nil nil)
                    "free"))))
@@ -807,6 +828,7 @@ question — was suppressed for the life of the Emacs session. The ask
 sat pending for an hour and then expired, which from the outside is
 indistinguishable from the agent never having asked."
   (let ((templedb-agent--asks-seen (make-hash-table :test 'equal))
+        (templedb-agent--ask-queue nil)
         (deferred nil))
     (cl-letf (((symbol-function 'templedb-agent--add-message)
                (lambda (&rest _) nil))
@@ -922,6 +944,174 @@ unclaimed so the next redelivery can still prompt."
     (should (string-match-p "mode: emacs-lisp-mode" out))
     (should (string-match-p "(message \"hello\")" out))))
 
+
+;;;; Several agents at once -------------------------------------------------
+
+(defconst templedb-agent-test--server "#!/bin/sh
+# Stand-in for `ai agent serve': answers every request, logs each one.
+# message.send is answered only once $0.go exists, as a run would be.
+echo start >> \"$0.log\"
+while IFS= read -r line; do
+  id=$(printf '%s' \"$line\" | sed 's/^{\"id\":\\([0-9]*\\).*/\\1/')
+  method=$(printf '%s' \"$line\" | sed 's/.*\"method\":\"\\([a-z._]*\\)\".*/\\1/')
+  echo \"$method\" >> \"$0.log\"
+  case $method in
+    message.send)
+      echo '{\"method\": \"event\", \"params\": {\"type\": \"run.started\", \"run_id\": 1}}'
+      while [ ! -e \"$0.go\" ]; do sleep 0.05; done
+      echo '{\"method\": \"event\", \"params\": {\"type\": \"run.completed\"}}' ;;
+  esac
+  echo \"{\\\"id\\\": $id, \\\"result\\\": {\\\"id\\\": $$}}\"
+done
+echo exit >> \"$0.log\"
+")
+
+(defmacro templedb-agent-test--with-server (&rest body)
+  "Run BODY with the agent executable replaced by the stand-in at SERVER."
+  (declare (indent 0))
+  `(let* ((server (make-temp-file "tdb-server"))
+          (templedb-agent-executable server)
+          (templedb-agent-perspectives nil)
+          (templedb-agent-autosave-idle-seconds nil))
+     (write-region templedb-agent-test--server nil server nil 'silent)
+     (set-file-modes server #o755)
+     (unwind-protect (progn ,@body)
+       (dolist (b (buffer-list))
+         (when (with-current-buffer b (derived-mode-p 'templedb-agent-mode))
+           (kill-buffer b)))
+       (dolist (p (process-list)) (delete-process p))
+       (dolist (f (file-expand-wildcards (concat server "*")))
+         (delete-file f)))))
+
+(defun templedb-agent-test--until (pred)
+  "Pump events until PRED holds; return whether it did within 5s."
+  (with-timeout (5 nil)
+    (while (not (funcall pred)) (accept-process-output nil 0.05))
+    t))
+
+(defun templedb-agent-test--log (server)
+  (let ((f (concat server ".log")))
+    (and (file-exists-p f)
+         (with-temp-buffer (insert-file-contents f)
+                           (split-string (buffer-string) "\n" t)))))
+
+(defun templedb-agent-test--new (project)
+  "Launch an agent without a resume offer; return its buffer."
+  (cl-letf (((symbol-function 'templedb-agent--resume-candidate) #'ignore))
+    (save-window-excursion (templedb-agent-new project) (current-buffer))))
+
+(defun templedb-agent-test--has-session (buf)
+  (templedb-agent-test--until
+   (lambda () (buffer-local-value 'templedb-agent--session-id buf))))
+
+(ert-deftest templedb-agent-test/launching-twice-gives-two-agents ()
+  "A second launch must not take over a first that has no id yet."
+  (templedb-agent-test--with-server
+    (let ((a (templedb-agent-test--new "woofs"))
+          (b (templedb-agent-test--new "woofs")))
+      (should-not (eq a b))
+      (should (templedb-agent-test--has-session a))
+      (should (templedb-agent-test--has-session b))
+      (should-not (equal (buffer-local-value 'templedb-agent--session-id a)
+                         (buffer-local-value 'templedb-agent--session-id b))))))
+
+(ert-deftest templedb-agent-test/resume-offer-skips-open-and-scheduled ()
+  (templedb-agent-test--in-buffer
+    (setq templedb-agent--session-id 4)
+    (cl-letf (((symbol-function 'call-process)
+               (lambda (&rest _)
+                 (insert "[{\"id\":5,\"status\":\"running\",\"title\":\"x\"},"
+                         "{\"id\":4,\"status\":\"waiting\",\"title\":\"open\"},"
+                         "{\"id\":3,\"status\":\"waiting\",\"title\":\"task:janitor\"},"
+                         "{\"id\":2,\"status\":\"waiting\",\"title\":null}]")
+                 0)))
+      (should (equal 2 (alist-get 'id (templedb-agent--resume-candidate "p")))))))
+
+(ert-deftest templedb-agent-test/closing-or-killing-leaves-no-process ()
+  "Both ways out save, exit, and start nothing new."
+  (dolist (how (list #'templedb-agent-close #'kill-buffer))
+    (templedb-agent-test--with-server
+      (let ((buf (templedb-agent-test--new "woofs")))
+        (should (templedb-agent-test--has-session buf))
+        (with-current-buffer buf
+          (templedb-agent--set-section-text "Notes" "keep me")
+          (funcall how))
+        (should-not (buffer-live-p buf))
+        (should (templedb-agent-test--until
+                 (lambda () (member "exit" (templedb-agent-test--log server)))))
+        (let ((log (templedb-agent-test--log server)))
+          (should (member "notes.set" log))
+          (should (= 1 (cl-count "start" log :test #'equal))))))))
+
+(ert-deftest templedb-agent-test/killing-mid-run-lets-the-run-finish ()
+  (templedb-agent-test--with-server
+    (let* ((buf (templedb-agent-test--new "woofs"))
+           (proc (buffer-local-value 'templedb-agent--process buf)))
+      (should (templedb-agent-test--has-session buf))
+      (with-current-buffer buf
+        (templedb-agent--send "message.send" '((content . "hi")) #'ignore)
+        (should (templedb-agent-test--until
+                 (lambda () templedb-agent--run-active))))
+      (kill-buffer buf)
+      (accept-process-output nil 0.3)
+      (should (process-live-p proc))
+      (write-region "" nil (concat server ".go") nil 'silent)
+      (should (templedb-agent-test--until
+               (lambda () (not (process-live-p proc))))))))
+
+(ert-deftest templedb-agent-test/restarted-process-reopens-the-session ()
+  "A new process refuses messages for a session it has not opened."
+  (templedb-agent-test--with-server
+    (let ((buf (templedb-agent-test--new "woofs")))
+      (should (templedb-agent-test--has-session buf))
+      (with-current-buffer buf
+        (delete-process templedb-agent--process)
+        (templedb-agent--send "run.resume" '((session_id . 1)) #'ignore)
+        (should (templedb-agent-test--until
+                 (lambda () (null templedb-agent--pending-requests)))))
+      (should (equal (last (templedb-agent-test--log server) 3)
+                     '("start" "session.open" "run.resume"))))))
+
+(ert-deftest templedb-agent-test/old-sentinel-spares-the-new-process ()
+  (templedb-agent-test--with-server
+    (let ((buf (templedb-agent-test--new "woofs")))
+      (with-current-buffer buf
+        (let ((new (templedb-agent--start-process)))
+          (accept-process-output nil 0.3)
+          (should (eq new templedb-agent--process))
+          (should (process-live-p new)))))))
+
+(ert-deftest templedb-agent-test/isolated-launch-keeps-its-one-process ()
+  "Restarting to add the env var lost the `session.create' in flight."
+  (templedb-agent-test--with-server
+    (let* ((templedb-agent--isolation '(42 . "/tmp/ws"))
+           (buf (templedb-agent-test--new "woofs")))
+      (should (templedb-agent-test--has-session buf))
+      (should (equal 42 (buffer-local-value 'templedb-agent--vcs-session-id buf)))
+      (should (= 1 (cl-count "start" (templedb-agent-test--log server)
+                             :test #'equal))))))
+
+(ert-deftest templedb-agent-test/send-before-session-keeps-the-text ()
+  (templedb-agent-test--in-buffer
+    (goto-char (templedb-agent--prompt-point))
+    (insert "do the thing")
+    (should-error (templedb-agent-send) :type 'user-error)
+    (should (equal (templedb-agent--get-prompt-text) "do the thing"))))
+
+(ert-deftest templedb-agent-test/asks-take-turns-at-the-minibuffer ()
+  "One agent's question must not open on top of another's."
+  (let ((templedb-agent--ask-queue nil) (depth 1) ran)
+    (cl-letf (((symbol-function 'minibuffer-depth) (lambda () depth))
+              ((symbol-function 'run-at-time) #'ignore))
+      (templedb-agent--ask-enqueue (lambda () (push 'a ran)))
+      (templedb-agent--ask-enqueue (lambda () (push 'b ran)))
+      (templedb-agent--ask-pump)
+      (should (null ran))
+      (setq depth 0)
+      (templedb-agent--ask-pump)
+      (should (equal ran '(a)))
+      (templedb-agent--ask-pump)
+      (should (equal ran '(b a))))))
 
 (provide 'test-templedb-agent)
 

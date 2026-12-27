@@ -3,11 +3,13 @@
 Launches Claude Code as a subprocess with --output-format stream-json,
 parses the streaming events, and converts them into normalized Temple Agent events.
 """
+import collections
 import json
 import os
 import shutil
 import select
 import subprocess
+import tempfile
 import time
 
 from logger import get_logger
@@ -16,7 +18,7 @@ from agent.events import (
     RUN_STARTED, RUN_COMPLETED, RUN_FAILED, RUN_INTERRUPTED,
     ASSISTANT_STARTED, ASSISTANT_DELTA, ASSISTANT_COMPLETED,
     TOOL_STARTED, TOOL_COMPLETED, TOOL_FAILED,
-    PROVIDER_RATE_LIMITED, PROVIDER_LOGIN_REQUIRED,
+    PROVIDER_RATE_LIMITED, PROVIDER_LOGIN_REQUIRED, AGENT_MESSAGE,
 )
 from agent.providers.base import BaseProvider
 
@@ -85,6 +87,27 @@ def _policy_prompt(policy):
         f"task genuinely requires a denied action, stop and record it as a "
         f"finding instead of attempting it another way."
     )
+
+
+# How much saved conversation to hand a Claude that cannot resume.
+MAX_HISTORY_BYTES = 60_000
+
+# Modes Emacs offers, as the CLI spells them. bypassPermissions is absent:
+# it is --dangerously-skip-permissions, the default here.
+_PERMISSION_MODES = {
+    "plan": "plan",
+    "acceptEdits": "acceptEdits",
+    "default": "manual",
+}
+
+# Usable in every mode. They only touch the agent's own Emacs buffer, and
+# with -p there is nobody to approve them one by one.
+_SESSION_TOOLS = [f"mcp__templedb__templedb_{name}" for name in (
+    "ask_user", "message_user", "query", "agent_context",
+    "agent_note_finding", "agent_finding_remove", "agent_todo_add",
+    "agent_todo_done", "agent_question_add", "agent_question_answered",
+    "agent_section_write", "agent_search_sections",
+    "agent_suggest_next_prompts")]
 
 
 class ClaudeCodeProvider(BaseProvider):
@@ -278,7 +301,6 @@ class ClaudeCodeProvider(BaseProvider):
         server with our agent session id in env. Claude Code loads this via
         --mcp-config. Returns the config file path (never cleaned up — small,
         under /tmp, harmless if it leaks)."""
-        import tempfile
         templedb_bin = shutil.which("templedb")
         if not templedb_bin:
             return None
@@ -299,7 +321,61 @@ class ClaudeCodeProvider(BaseProvider):
             json.dump(cfg, f)
         return path
 
+    def external_session_id(self):
+        return self._session_id
+
+    def _prompt(self, messages):
+        """The prompt text: every unanswered user message.
+
+        Several can be waiting when some were queued during a run; sending
+        only the last silently dropped the others. With no Claude session
+        to resume, the stored conversation goes in front, since Claude
+        would otherwise see a reply to a conversation it has no trace of.
+        """
+        start = len(messages)
+        while start and messages[start - 1].get("role") == "user":
+            start -= 1
+        waiting = messages[start:] or messages[-1:]
+        prompt = "\n\n".join(m.get("content_text", "") for m in waiting)
+        if self._session_id:
+            return prompt
+        history = "\n\n".join(
+            f"[{m.get('role')}]\n{m['content_text']}"
+            for m in messages[:-len(waiting)] if m.get("content_text"))
+        if not history:
+            return prompt
+        # One argv entry is limited to 128 KiB, so keep the recent end.
+        raw = history.encode()
+        if len(raw) > MAX_HISTORY_BYTES:
+            history = ("[earlier messages omitted]\n"
+                       + raw[-MAX_HISTORY_BYTES:].decode(errors="ignore"))
+        return (
+            "[This conversation is being continued in a new process. "
+            "Its saved messages follow, for context only.]\n\n"
+            f"{history}\n\n"
+            "[End of saved messages. The user's new message:]\n\n"
+            f"{prompt}")
+
     def send(self, messages, context=None):
+        self._resume_missing = False
+        yield from self._run(messages, context)
+        if not self._resume_missing or self._cancelled:
+            return
+        # Claude files transcripts by directory and prunes them, so a
+        # stored id can stop resolving. Failing would brick the session.
+        logger.warning("Claude session %s not found; starting a new one",
+                       self._session_id)
+        self._session_id = None
+        self._resume_missing = False
+        yield make_event(
+            AGENT_MESSAGE, summary="Previous Claude session not found",
+            header="Context",
+            body=("Claude's own record of this conversation is gone. "
+                  "Continuing from the messages saved in TempleDB; earlier "
+                  "tool output is not included."))
+        yield from self._run(messages, context, announce=False)
+
+    def _run(self, messages, context=None, announce=True):
         self._cancelled = False
         self._active_tools = {}
 
@@ -310,7 +386,7 @@ class ClaudeCodeProvider(BaseProvider):
                              error="Install Claude Code")
             return
 
-        last_message = messages[-1].get("content_text", "")
+        prompt = self._prompt(messages)
 
         cmd = [self._claude_path, "-p",
                "--output-format", "stream-json",
@@ -320,13 +396,23 @@ class ClaudeCodeProvider(BaseProvider):
             cmd.extend(["--model", self._model])
         if self._session_id:
             cmd.extend(["--resume", self._session_id])
-        cmd.append("--dangerously-skip-permissions")
+        permission_mode = _PERMISSION_MODES.get(
+            (context or {}).get("permission_mode"))
+        if permission_mode:
+            cmd.extend(["--permission-mode", permission_mode,
+                        "--allowedTools", ",".join(_SESSION_TOOLS)])
+        else:
+            cmd.append("--dangerously-skip-permissions")
 
         # An unattended run gets a different system-prompt tail and a
         # PreToolUse deny hook. Both come from the context the service was
         # handed, so an interactive Emacs run (which passes neither) keeps
         # exactly the behaviour it had before.
         policy = (context or {}).get("policy")
+        if permission_mode == "plan":
+            # Plan mode alone yields to allow rules in the user's settings;
+            # the deny hook does not.
+            policy = "readonly"
         autonomous = bool((context or {}).get("autonomous"))
 
         # If the service passed our agent session id, wire the MCP bridge so
@@ -369,10 +455,20 @@ class ClaudeCodeProvider(BaseProvider):
         # (e.g. a bullet pasted from a reply) is misread as an unknown option
         # and Claude exits with code 1 before doing anything.
         cmd.append("--")
-        cmd.append(last_message)
+        cmd.append(prompt)
 
         logger.info(f"Launching Claude: {' '.join(cmd[:6])}...")
-        yield make_event(RUN_STARTED, summary="Sending to Claude Code")
+        if announce:
+            yield make_event(RUN_STARTED, summary="Sending to Claude Code")
+
+        # A file, not a pipe. Nothing reads stderr until Claude exits, so
+        # once a pipe filled (64 KiB) Claude blocked writing to it and the
+        # run hung for good.
+        stderr_file = tempfile.TemporaryFile()
+
+        def read_stderr():
+            stderr_file.seek(0)
+            return stderr_file.read().decode(errors="replace")
 
         try:
             # stdin=DEVNULL: our parent stdin is the Emacs↔serve JSON pipe; if
@@ -404,8 +500,7 @@ class ClaudeCodeProvider(BaseProvider):
                 child_env["TEMPLEDB_AGENT_POLICY"] = policy
             self._process = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, bufsize=1,
+                stdout=subprocess.PIPE, stderr=stderr_file,
                 cwd=context.get("cwd") if context else None,
                 env=child_env,
             )
@@ -420,8 +515,13 @@ class ClaudeCodeProvider(BaseProvider):
             # emitted, emacs sees the run as still-running. We poll for data
             # with a 1s timeout, and every timeout we check if the child is
             # still alive. If it exited, drain any buffered stdout and stop.
+            # Lines are split here rather than by readline(), whose buffer
+            # select() cannot see into: when several arrived at once, all
+            # but the first waited there until Claude next wrote something.
             stdout = self._process.stdout
-            drain = False
+            lines = collections.deque()
+            partial = b""
+            exited = False
             last_stdout_at = time.time()
             deadline_at = (context or {}).get("deadline_at")
             while True:
@@ -456,40 +556,30 @@ class ClaudeCodeProvider(BaseProvider):
                     )
                     break
 
-                ready, _, _ = select.select([stdout], [], [], 1.0)
+                if lines:
+                    ready = []
+                else:
+                    ready, _, _ = select.select([stdout], [], [], 1.0)
                 if ready:
-                    line = stdout.readline()
-                    if not line:
+                    chunk = os.read(stdout.fileno(), 65536)
+                    if not chunk:
                         # EOF — Claude closed stdout cleanly.
-                        break
+                        if not partial:
+                            break
+                        chunk = b"\n"  # an unterminated last line
                     last_stdout_at = time.time()
+                    *complete, partial = (partial + chunk).split(b"\n")
+                    lines.extend(complete)
+                    continue
+                elif lines:
+                    line = lines.popleft().decode(errors="replace")
                 elif self._process.poll() is not None:
-                    # Child exited but stdout might still have buffered data
-                    # from a grandchild or late flush. Drain once, then stop.
-                    if drain:
+                    # Exited, though a grandchild may still hold the pipe
+                    # open. Look once more for what it wrote last.
+                    if exited:
                         break
-                    drain = True
-                    remainder = stdout.read() or ""
-                    if not remainder:
-                        break
-                    # Push each remainder line through the same normalizer.
-                    for line in remainder.splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        for normalized in self._normalize_claude_event(
-                                event, assistant_started, accumulated_text):
-                            ntype = normalized.get("type")
-                            if ntype == ASSISTANT_STARTED:
-                                assistant_started = True
-                            if ntype in (RUN_FAILED, PROVIDER_LOGIN_REQUIRED):
-                                terminal_emitted = True
-                            yield normalized
-                    break
+                    exited = True
+                    continue
                 else:
                     # No data, child still alive. If we've been silent past
                     # the idle timeout AND at least one tool_use is still
@@ -544,6 +634,12 @@ class ClaudeCodeProvider(BaseProvider):
                 self._process.kill()
                 self._process.wait()
 
+            if self._resume_missing or (
+                    self._process.returncode and self._session_id
+                    and "No conversation found" in read_stderr()):
+                self._resume_missing = True
+                return
+
             if self._process.returncode == 0:
                 if accumulated_text:
                     yield make_event(ASSISTANT_COMPLETED,
@@ -552,7 +648,7 @@ class ClaudeCodeProvider(BaseProvider):
                 yield make_event(RUN_COMPLETED, summary="Done",
                                  **self._final_stats)
             elif not terminal_emitted:
-                stderr = self._process.stderr.read() if self._process.stderr else ""
+                stderr = read_stderr()
                 yield make_event(RUN_FAILED,
                                  summary=f"Claude exited with code {self._process.returncode}",
                                  error=stderr[:500])
@@ -560,6 +656,7 @@ class ClaudeCodeProvider(BaseProvider):
             logger.error(f"Claude provider error: {e}")
             yield make_event(RUN_FAILED, summary=f"Error: {e}", error=str(e))
         finally:
+            stderr_file.close()
             self._process = None
 
     def _normalize_claude_event(self, event, assistant_started, accumulated_text):
@@ -570,9 +667,22 @@ class ClaudeCodeProvider(BaseProvider):
             self._session_id = event.get("session_id")
             return
 
-        elif event_type == "assistant":
+        # `user` as well as `assistant`: tool calls arrive in assistant
+        # messages but their results come back in user ones. Reading only
+        # the former meant no tool ever completed (55,567 tool.started and
+        # 0 tool.completed in the event log on 2026-12-26), so
+        # `_active_tools` only grew and the idle guard in send() killed
+        # healthy runs that were merely quiet, reporting a wedged tool.
+        elif event_type in ("assistant", "user"):
             message = event.get("message", {})
             content = message.get("content", [])
+            if event_type == "user":
+                # Prompt text and skill bodies are also user content, and
+                # must not be streamed back as the assistant's reply.
+                content = [b for b in content
+                           if isinstance(b, dict)
+                           and b.get("type") == "tool_result"
+                           ] if isinstance(content, list) else []
 
             error = event.get("error")
             if error == "authentication_failed":
@@ -675,6 +785,9 @@ class ClaudeCodeProvider(BaseProvider):
         elif event_type == "result":
             is_error = event.get("is_error", False)
             self._capture_result_stats(event)
+            if is_error and "No conversation found" in str(event.get("errors")):
+                self._resume_missing = True  # send() starts over
+                return
             if is_error:
                 result_text = event.get("result", "Unknown error")
                 if "login" in result_text.lower():

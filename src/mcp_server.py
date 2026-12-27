@@ -314,7 +314,9 @@ class MCPServer:
         if self._db_conn is None:
             return
         try:
-            self._db_conn.close()
+            # Not a bare close(): see close_sqlite on the fds that leaks.
+            from db_utils import close_sqlite
+            close_sqlite(self._db_conn)
         except Exception:
             pass
         self._db_conn = None

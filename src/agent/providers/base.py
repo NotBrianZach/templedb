@@ -41,6 +41,14 @@ class BaseProvider(ABC):
     def cancel(self):
         """Cancel the current generation. Best-effort."""
 
+    def external_session_id(self):
+        """The provider's own id for this conversation, once known.
+
+        The service stores it so a later process can resume. Some
+        providers only learn it mid-run, too late for start() to return.
+        """
+        return None
+
     def resume(self, messages, context=None):
         """Resume after interruption. Default: just send again."""
         return self.send(messages, context)

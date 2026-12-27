@@ -366,11 +366,33 @@ def get_simple_connection(db_path: str = None, row_factory: bool = False) -> sql
     return conn
 
 
+def close_sqlite(conn: sqlite3.Connection) -> None:
+    """Close CONN for real, including the statements cr-sqlite holds on it.
+
+    cr-sqlite caches prepared statements on every connection it is loaded
+    into. sqlite3_close_v2 -- what Connection.close() calls -- does not
+    release a connection with unfinalized statements; it leaves a zombie
+    that keeps its database and -wal descriptors for the life of the
+    process, with no error. `crsql_finalize()` drops the cache first.
+
+    Retiring pooled connections every 60s therefore leaked two fds a
+    minute, and an `ai agent serve` hit the 1024 soft limit after about
+    8.5 hours. From then on every query failed with "unable to open
+    database file": three agents were found that way on 2026-12-26, each
+    at exactly 1024 fds, 508 of them the database.
+    """
+    try:
+        conn.execute("SELECT crsql_finalize()").close()
+    except sqlite3.Error:
+        pass  # extension not loaded, or already closed
+    conn.close()
+
+
 def close_connection():
     """Close thread-local connection"""
     if hasattr(_thread_local, 'connection'):
         try:
-            _thread_local.connection.close()
+            close_sqlite(_thread_local.connection)
         finally:
             delattr(_thread_local, 'connection')
             # Must go with it, or a later get_connection() opens a fresh

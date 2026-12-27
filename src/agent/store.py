@@ -336,19 +336,16 @@ def list_runs(session_id):
 
 def add_message(session_id, role, content_text, run_id=None, content_format="org"):
     """Add a message to a session. Auto-assigns sequence number. Returns message row."""
-    # Get next sequence number
-    row = query_one(
-        "SELECT COALESCE(MAX(sequence_number), 0) + 1 as next_seq FROM agent_messages WHERE session_id = ?",
-        (session_id,),
-    )
-    seq = row["next_seq"]
     now = _now()
-
+    # Numbered inside the INSERT: reading the maximum first let two
+    # threads take the same number, and one message was refused.
     msg_id = execute(
         """INSERT INTO agent_messages
            (session_id, run_id, sequence_number, role, content_text, content_format, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (session_id, run_id, seq, role, content_text, content_format, now, now),
+           SELECT ?, ?, COALESCE(MAX(sequence_number), 0) + 1, ?, ?, ?, ?, ?
+             FROM agent_messages WHERE session_id = ?""",
+        (session_id, run_id, role, content_text, content_format, now, now,
+         session_id),
     )
     return query_one("SELECT * FROM agent_messages WHERE id = ?", (msg_id,))
 
@@ -462,11 +459,13 @@ def add_event(run_id, event_type, summary=None, payload=None, raw_payload=None):
             (run_id, seq, event_type, summary, payload_json, raw_json, _now()),
         )
 
-        # Update run's sequence counter
+        # Update run's sequence counter. Must commit: nothing below does
+        # for a non-tool event, and an uncommitted UPDATE holds the
+        # database's one write lock. After run.started that lasted until
+        # Claude's first output, blocking every other agent's writes.
         execute(
             "UPDATE agent_runs SET last_event_sequence = ? WHERE id = ?",
             (seq, run_id),
-            commit=False,
         )
 
         # Best-effort tool_calls integration.

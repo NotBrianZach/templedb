@@ -125,6 +125,7 @@ class AgentService:
         self._active_run = {}  # session_id -> run dict
         self._event_callbacks = []  # list of fn(session_id, run_id, event)
         self._cancel_flags = {}  # session_id -> threading.Event
+        self._queued_context = {}  # session_id -> context of a queued message
         self._lock = threading.Lock()
         # Poller for MCP-bridge-written pending asks (out-of-process producer).
         self._ask_poll_thread = None
@@ -155,6 +156,29 @@ class AgentService:
             return True
         except ValueError:
             return False
+
+    def _reserve_run(self, session_id):
+        """Claim SESSION_ID for one run. False if it already has one.
+
+        Check and claim are one step under the lock. As two, a pair of
+        sends arriving together could both see an idle session.
+        """
+        with self._lock:
+            if session_id in self._active_run:
+                return False
+            self._active_run[session_id] = {}
+            return True
+
+    def _publish(self, session_id, run_id, stored, event):
+        """Enrich EVENT, push it to the callbacks, and return it.
+
+        Yielding alone reaches only whoever iterates send_message; Emacs
+        and the broker hear callbacks. Cancellation used to be yielded
+        only, so Emacs showed a cancelled run as running for good.
+        """
+        enriched = self._enrich_event(session_id, run_id, stored, event)
+        self._emit_event(session_id, run_id, enriched)
+        return enriched
 
     def _emit_event(self, session_id, run_id, event):
         """Send event to all registered callbacks."""
@@ -309,8 +333,11 @@ class AgentService:
         project_id = None
         if project_slug:
             project = query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
-            if project:
-                project_id = project["id"]
+            if not project:
+                # Falling through left project_id None, i.e. no filter:
+                # an unknown slug listed every project's sessions.
+                return []
+            project_id = project["id"]
         provider_id = None
         if provider_name:
             prov = query_one("SELECT id FROM agent_providers WHERE name = ?", (provider_name,))
@@ -374,9 +401,8 @@ class AgentService:
         # holds stdin open (`claude --input-format stream-json`); until that
         # exists this is the honest behaviour, and it says so to the user
         # instead of silently reordering their message.
-        with self._lock:
-            busy = session_id in self._active_run
-        if busy:
+        reserved = self._reserve_run(session_id)
+        if not reserved:
             if content is None:
                 logger.warning(
                     f"refusing concurrent run for session {session_id}: "
@@ -385,11 +411,18 @@ class AgentService:
                 )
                 return
             store.add_message(session_id, ROLE_USER, content)
+            if context:
+                self._queued_context[session_id] = context
+            content = None
+            # The run may have ended, and checked for queued messages,
+            # just before that one was stored. Then it is ours to answer.
+            reserved = self._reserve_run(session_id)
+        if not reserved:
             logger.info(
                 f"session {session_id} busy — queued message for the "
                 f"post-turn drain instead of starting a second run"
             )
-            yield self._enrich_event(
+            yield self._publish(
                 session_id,
                 self._active_run.get(session_id, {}).get("id"),
                 {},
@@ -404,84 +437,111 @@ class AgentService:
             )
             return
 
-        # Store user message (skipped on resume — the pending message is
-        # already in the DB and re-adding it would duplicate seq 79/80-style
-        # orphans as a fresh tail user message).
-        if content is not None:
-            store.add_message(session_id, ROLE_USER, content)
+        try:
+            # Store user message (skipped on resume — the pending message is
+            # already in the DB and re-adding it would duplicate seq 79/80-style
+            # orphans as a fresh tail user message).
+            if content is not None:
+                store.add_message(session_id, ROLE_USER, content)
+            else:
+                # Whoever held the session before us may have answered it.
+                tail = store.get_messages(session_id)
+                if not tail or tail[-1]["role"] != ROLE_USER:
+                    self._active_run.pop(session_id, None)
+                    return
 
-        # Auto-title from first user message. On resume the caller passed no
-        # new content, so title from whatever's already in history.
-        if not session.get("title"):
-            title_source = content
-            if title_source is None:
-                for m in store.get_messages(session_id):
-                    if m["role"] == ROLE_USER:
-                        title_source = m["content_text"]
-                        break
-            if title_source:
-                title = title_source[:80].strip()
-                if len(title_source) > 80:
-                    title += "..."
-                store.update_session_title(session_id, title)
+            # Auto-title from first user message. On resume the caller passed no
+            # new content, so title from whatever's already in history.
+            if not session.get("title"):
+                title_source = content
+                if title_source is None:
+                    for m in store.get_messages(session_id):
+                        if m["role"] == ROLE_USER:
+                            title_source = m["content_text"]
+                            break
+                if title_source:
+                    title = title_source[:80].strip()
+                    if len(title_source) > 80:
+                        title += "..."
+                    store.update_session_title(session_id, title)
 
-        # Create run
-        run = store.create_run(session_id)
-        run_id = run["id"]
-        self._active_run[session_id] = run
+            # Create run
+            run = store.create_run(session_id)
+            run_id = run["id"]
+            self._active_run[session_id] = run
 
-        # Update session status
-        store.update_session_status(session_id, SESSION_RUNNING)
+            # Update session status
+            store.update_session_status(session_id, SESSION_RUNNING)
 
-        # Register session for the ask-poll thread so it forwards MCP-bridge
-        # asks (from templedb_ask_user / templedb_message_user) to Emacs.
-        self._register_ask_poll(session_id, run_id)
+            # Register session for the ask-poll thread so it forwards MCP-bridge
+            # asks (from templedb_ask_user / templedb_message_user) to Emacs.
+            self._register_ask_poll(session_id, run_id)
 
-        # Set up cancel flag
-        cancel_event = threading.Event()
-        self._cancel_flags[session_id] = cancel_event
+            # Set up cancel flag
+            cancel_event = threading.Event()
+            self._cancel_flags[session_id] = cancel_event
 
-        # Build message history for provider
-        messages = store.get_messages(session_id)
-        message_list = [{"role": m["role"], "content_text": m["content_text"]} for m in messages]
+            # Placeholder for the streamed reply, stored before the history is
+            # read: a message queued from here on sorts after it and is left
+            # for the drain, rather than falling between the two.
+            assistant_msg = store.add_message(session_id, ROLE_ASSISTANT, "", run_id=run_id)
 
-        # Inject cwd so Claude Code auto-loads the project's CLAUDE.md
-        cwd = _resolve_cwd(session, context)
-        if cwd:
+            # Build message history for provider
+            message_list = [
+                {"role": m["role"], "content_text": m["content_text"]}
+                for m in store.get_messages(session_id)
+                if m["sequence_number"] < assistant_msg["sequence_number"]]
+
+            # Inject cwd so Claude Code auto-loads the project's CLAUDE.md
+            cwd = _resolve_cwd(session, context)
+            if cwd:
+                context = dict(context) if context else {}
+                context["cwd"] = cwd
+
+            # Give the provider our agent session id so it can wire the
+            # per-session MCP config env var (TEMPLEDB_AGENT_SESSION_ID) — the
+            # templedb_ask_user MCP tool reads that to route asks back here.
             context = dict(context) if context else {}
-            context["cwd"] = cwd
+            context["agent_session_id"] = session_id
 
-        # Give the provider our agent session id so it can wire the
-        # per-session MCP config env var (TEMPLEDB_AGENT_SESSION_ID) — the
-        # templedb_ask_user MCP tool reads that to route asks back here.
-        context = dict(context) if context else {}
-        context["agent_session_id"] = session_id
+            # The session's project, for providers that resolve credentials or
+            # config per project. `openrouter` needs it because the stored
+            # OPENROUTER_API_KEY secrets here are project-scoped rather than
+            # global, so a global-only lookup finds nothing.
+            if session.get("project_slug"):
+                context.setdefault("project_slug", session["project_slug"])
+        except BaseException:
+            # Nothing below will run to release the session.
+            self._active_run.pop(session_id, None)
+            self._cancel_flags.pop(session_id, None)
+            raise
 
-        # The session's project, for providers that resolve credentials or
-        # config per project. `openrouter` needs it because the stored
-        # OPENROUTER_API_KEY secrets here are project-scoped rather than
-        # global, so a global-only lookup finds nothing.
-        if session.get("project_slug"):
-            context.setdefault("project_slug", session["project_slug"])
-
-        # Create placeholder assistant message for streaming
-        assistant_msg = store.add_message(session_id, ROLE_ASSISTANT, "", run_id=run_id)
         accumulated_text = []
         last_flush_time = time.time()
         run_completed_cleanly = False
+        external_id = session.get("external_session_id")
+
+        def finish_cancelled():
+            if accumulated_text:
+                store.update_message_content(assistant_msg["id"], "".join(accumulated_text))
+            store.complete_run(run_id, status=RUN_STATUS_CANCELLED)
+            store.update_session_status(session_id, SESSION_CANCELLED)
+            event = make_event(RUN_INTERRUPTED, summary="Cancelled by user")
+            stored = store.add_event(run_id, event["type"],
+                                     summary=event.get("summary"))
+            return self._publish(session_id, run_id, stored, event)
 
         try:
             for raw_event in provider.send(message_list, context):
+                # Kept as soon as the provider knows it, so that a new
+                # process can resume the conversation even if this one dies.
+                current_id = provider.external_session_id()
+                if current_id and current_id != external_id:
+                    external_id = current_id
+                    store.update_session_external_id(session_id, external_id)
+
                 if cancel_event.is_set():
-                    # Flush accumulated text
-                    if accumulated_text:
-                        store.update_message_content(assistant_msg["id"], "".join(accumulated_text))
-                    store.complete_run(run_id, status=RUN_STATUS_CANCELLED)
-                    store.update_session_status(session_id, SESSION_CANCELLED)
-                    cancel_evt = make_event(RUN_INTERRUPTED, summary="Cancelled by user")
-                    stored = store.add_event(run_id, cancel_evt["type"],
-                                             summary=cancel_evt.get("summary"))
-                    yield self._enrich_event(session_id, run_id, stored, cancel_evt)
+                    yield finish_cancelled()
                     return
 
                 event = provider.normalize_event(raw_event)
@@ -510,9 +570,7 @@ class AgentService:
                     stored = {"sequence_number": 0}
 
                 # Emit to callbacks and yield
-                enriched = self._enrich_event(session_id, run_id, stored, event)
-                self._emit_event(session_id, run_id, enriched)
-                yield enriched
+                yield self._publish(session_id, run_id, stored, event)
 
                 # Final flush on assistant completion
                 if event_type == ASSISTANT_COMPLETED:
@@ -542,6 +600,11 @@ class AgentService:
                     except Exception as log_err:
                         logger.warning(f"Work log write failed: {log_err}")
 
+            # A cancelled provider may stop without a closing event.
+            if cancel_event.is_set() and not run_completed_cleanly:
+                yield finish_cancelled()
+                return
+
         except Exception as e:
             # Flush any accumulated text
             if accumulated_text:
@@ -549,7 +612,7 @@ class AgentService:
             store.complete_run(run_id, status=RUN_STATUS_FAILED, error_text=str(e))
             store.update_session_status(session_id, SESSION_FAILED)
             error_event = make_event(RUN_FAILED, summary=f"Error: {e}", error=str(e))
-            yield self._enrich_event(session_id, run_id, {}, error_event)
+            yield self._publish(session_id, run_id, {}, error_event)
             raise
 
         finally:
@@ -571,8 +634,12 @@ class AgentService:
                 logger.info(
                     f"draining queued user message(s) for session {session_id}"
                 )
+                # The queued message's own context wins: plan mode may
+                # have been switched on since this run began.
+                queued = self._queued_context.pop(session_id, None)
                 yield from self.send_message(
-                    session_id, content=None, context=context
+                    session_id, content=None,
+                    context={**(context or {}), **(queued or {})}
                 )
 
     def _enrich_event(self, session_id, run_id, stored, event):
@@ -607,6 +674,8 @@ class AgentService:
         """
         store.add_message(session_id, ROLE_USER, content)
         logger.info(f"Queued message for session {session_id}")
+        if context:
+            self._queued_context[session_id] = context
 
         with self._lock:
             has_active_run = session_id in self._active_run

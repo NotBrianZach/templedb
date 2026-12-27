@@ -169,6 +169,7 @@ class TestQueueMessage(unittest.TestCase):
         class AlwaysFailProvider:
             def start(self, **kw): return {}
             def normalize_event(self, ev): return ev
+            def external_session_id(self): return None
             def send(self, messages, context=None):
                 yield make_event(RUN_STARTED, summary="starting")
                 yield make_event(RUN_FAILED, summary="boom", error="boom")

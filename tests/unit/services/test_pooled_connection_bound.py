@@ -220,3 +220,38 @@ def test_other_threads_connections_are_untouched(pooled):
 
     assert theirs['conn'] is not mine
     assert theirs['ok'] is True, f"closed another thread's connection: {theirs['ok']}"
+
+
+# ─── closing gives the descriptors back ─────────────────────────────────
+
+def _open_fds(db):
+    import os
+    n = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            n += str(db) in os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            pass
+    return n
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
+def test_retiring_connections_does_not_leak_descriptors(pooled):
+    """cr-sqlite's cached statements made every close() a no-op at the OS
+    level, so an agent backend ran out of descriptors in ~8.5 hours."""
+    db_utils, db = pooled
+    if db_utils.CRSQLITE_LOAD_ERROR:
+        pytest.skip(f"cr-sqlite unavailable: {db_utils.CRSQLITE_LOAD_ERROR}")
+    db_utils.close_connection()
+    for _ in range(10):
+        db_utils.query_all("SELECT * FROM t")
+        db_utils.close_connection()
+    assert _open_fds(db) == 0
+
+
+def test_close_works_without_the_extension(tmp_path):
+    import db_utils
+    conn = sqlite3.connect(tmp_path / "plain.sqlite")
+    db_utils.close_sqlite(conn)
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")

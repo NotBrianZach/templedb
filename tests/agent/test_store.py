@@ -195,6 +195,17 @@ class TestStore(unittest.TestCase):
         run = get_run(run['id'])
         self.assertEqual(run['status'], 'interrupted')
 
+    def test_recording_an_event_releases_the_write_lock(self):
+        """run.started left its transaction open until Claude's first
+        output, 22s on average, blocking every other agent's writes."""
+        import db_utils
+        from agent.store import create_session, create_run, add_event
+        run = create_run(create_session('fake')['id'])
+        for kind in ('run.started', 'tool.started', 'tool.completed',
+                     'provider.rate_limited'):
+            add_event(run['id'], kind)
+            self.assertFalse(db_utils.get_connection().in_transaction, kind)
+
 
 if __name__ == '__main__':
     unittest.main()
