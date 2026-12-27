@@ -924,10 +924,10 @@ class CheckoutRepository(BaseRepository):
         every one of them work, which is how the first attempt at this
         guard still let six `file set` files be re-added.
 
-        Only status='deleted' counts as a tombstone. 'archived' is what
-        import-history gives a path it knows only from git history; nobody
-        deleted it here, so bytes matching its last commit are a live file
-        this database has not recorded yet, not debris.
+        'archived' is what import-history gives a path it knows only from
+        git history. Bytes matching its last commit are a live file this
+        database has not recorded yet, unless that history ends with the
+        path being deleted; see `deleted_in_history`.
 
         Both sentinels are excluded because either would compare against
         a disk hash and never match: 'DELETED' (569 rows) and empty (29).
@@ -940,7 +940,7 @@ class CheckoutRepository(BaseRepository):
         marks = ",".join("?" * len(untracked))
         try:
             rows = self.query_all(f"""
-                SELECT pf.file_path, (
+                SELECT pf.id, pf.file_path, pf.status, (
                          SELECT vfs.content_hash
                            FROM vcs_file_states vfs
                            JOIN vcs_commits vc ON vc.id = vfs.commit_id
@@ -952,7 +952,8 @@ class CheckoutRepository(BaseRepository):
                                    vfs.commit_id DESC LIMIT 1
                        ) AS last_hash
                   FROM project_files pf
-                 WHERE pf.project_id = ? AND pf.status = 'deleted'
+                 WHERE pf.project_id = ?
+                   AND pf.status IN ('deleted', 'archived')
                    AND pf.file_path IN ({marks})
             """, (project_id, *untracked))
         except Exception as e:
@@ -962,7 +963,10 @@ class CheckoutRepository(BaseRepository):
             logger.debug("Could not classify deletion debris: %s", e)
             return untracked, []
 
-        deleted_hash = {r['file_path']: r['last_hash'] for r in rows}
+        deleted_hash = {
+            r['file_path']: r['last_hash'] for r in rows
+            if r['status'] == 'deleted'
+            or self.deleted_in_history(r['id'], root, r['file_path'])}
         work, debris = [], []
         for rel in untracked:
             want = deleted_hash.get(rel)
@@ -985,6 +989,40 @@ class CheckoutRepository(BaseRepository):
                 project_id, root, work)
             debris.extend(git_debris)
         return work, debris
+
+    def deleted_in_history(self, file_id: int, root, rel: str) -> bool:
+        """Does an 'archived' path's imported history end in a deletion?
+
+        import-history leaves such a path 'archived' instead of marking it
+        'deleted', because materialize unlinks 'deleted' paths even when
+        .gitignore matches them. A `.env` that was committed once and then
+        untracked would be removed from the checkout.
+
+        Imported commits can share a timestamp, and they are inserted
+        parents first, so the row id breaks the tie. That order spans
+        branches, so a path git tracks in `root` itself is live whatever
+        another branch did to it.
+        """
+        import subprocess
+
+        last = self.query_one("""
+            SELECT vfs.change_type FROM vcs_file_states vfs
+              JOIN vcs_commits vc ON vc.id = vfs.commit_id
+             WHERE vfs.file_id = ?
+             ORDER BY vc.commit_timestamp DESC, vfs.commit_id DESC LIMIT 1
+        """, (file_id,))
+        if not last or last['change_type'] != 'deleted':
+            return False
+        try:
+            return subprocess.run(
+                ['git', '--literal-pathspecs', 'ls-files',
+                 '--error-unmatch', '--', rel],
+                cwd=str(root), timeout=15, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL).returncode != 0
+        except (OSError, subprocess.SubprocessError) as e:
+            # Unknown counts as live: a wrong 'deleted' drops an edit.
+            logger.debug("Could not ask git about %s: %s", rel, e)
+            return False
 
     def _split_git_deletion_debris(self, project_id: int, root,
                                    candidates: List[str]):

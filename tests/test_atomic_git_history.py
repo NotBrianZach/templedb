@@ -219,3 +219,60 @@ def test_scan_activates_history_only_file(history, monkeypatch):
         SELECT pf.status, fc.content_hash IS NOT NULL FROM project_files pf
         LEFT JOIN file_contents fc ON fc.file_id=pf.id AND fc.is_current=1
         WHERE file_path='new'""").fetchone()) == ("active", 1)
+
+
+def _scan(importer):
+    from importer import WorkingStateDetector
+    return WorkingStateDetector(
+        "demo", str(importer.git_repo_path)).detect_changes()
+
+
+def _status(db, path):
+    return db.execute("SELECT status FROM project_files WHERE file_path=?",
+                      (path,)).fetchone()[0]
+
+
+def _debris(importer, root, path):
+    from repositories.checkout_repository import CheckoutRepository
+    return CheckoutRepository().deletion_debris(
+        importer.project_id, str(root), [path])
+
+
+def test_leftover_copy_of_git_deleted_file_stays_deleted(history):
+    """Not marked 'deleted' either: materialize would unlink the path even
+    where it is now a gitignored local file."""
+    importer, db, _, _ = history
+    importer.import_full_history()
+    left = importer.git_repo_path / "gone"
+    left.write_text("original")
+    assert list(_debris(importer, importer.git_repo_path, "gone")) == ["gone"]
+    assert _scan(importer)["debris"] == 1
+    assert _status(db, "gone") == "archived"
+
+    left.write_text("rewritten")
+    assert not _debris(importer, importer.git_repo_path, "gone")
+    assert _scan(importer)["debris"] == 0
+    assert _status(db, "gone") == "active"
+
+
+def test_file_readded_in_git_is_live(history):
+    importer, db, _, _ = history
+    importer.import_full_history()
+    repo = importer.git_repo_path
+    (repo / "gone").write_text("original")
+    subprocess.run(["git", "add", "gone"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "restore"], cwd=repo, check=True)
+    importer.import_full_history()
+    assert not _debris(importer, repo, "gone")
+    _scan(importer)
+    assert _status(db, "gone") == "active"
+
+
+def test_file_deleted_only_on_another_branch_is_live(history):
+    importer, db, _, _ = history
+    importer.import_full_history()
+    repo = importer.git_repo_path
+    subprocess.run(["git", "checkout", "-q", "stable"], cwd=repo, check=True)
+    assert not _debris(importer, repo, "gone")
+    _scan(importer)
+    assert _status(db, "gone") == "active"

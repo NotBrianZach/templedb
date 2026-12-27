@@ -840,7 +840,7 @@ class WorkingStateDetector:
                     FROM vcs_file_states vfs
                     JOIN vcs_commits vc ON vc.id = vfs.commit_id
                     WHERE vfs.file_id = ? AND vfs.change_type != 'deleted'
-                    ORDER BY vc.commit_timestamp DESC
+                    ORDER BY vc.commit_timestamp DESC, vfs.commit_id DESC
                     LIMIT 1
                 """, (file_id,))
 
@@ -895,13 +895,17 @@ class WorkingStateDetector:
                 # reactivation only puts back one of the two things that
                 # make the row real.
                 if was_tombstoned:
-                    # 'archived' (history-only, see git_history.py) was
-                    # never deleted, so matching bytes are a live file.
+                    # An 'archived' path (history-only, see git_history.py)
+                    # is a live file unless its history ends in a deletion.
+                    from repositories.checkout_repository import (
+                        CheckoutRepository)
                     unchanged_since_deletion = bool(
-                        tracked_status.get(rel_path) == 'deleted'
-                        and last_committed
+                        last_committed
                         and last_committed['content_hash']
-                        == file_content.hash_sha256)
+                        == file_content.hash_sha256
+                        and (tracked_status.get(rel_path) == 'deleted'
+                             or CheckoutRepository().deleted_in_history(
+                                 file_id, self.project_root, rel_path)))
                     if unchanged_since_deletion:
                         changes['debris'] += 1
                         debris_paths.append(rel_path)
