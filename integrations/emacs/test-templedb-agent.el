@@ -1113,6 +1113,48 @@ echo exit >> \"$0.log\"
       (templedb-agent--ask-pump)
       (should (equal ran '(b a))))))
 
+;;;; Status line ----------------------------------------------------------
+
+(defun templedb-agent-test--event (type &optional summary &rest data)
+  "Deliver an event of TYPE with SUMMARY and a DATA alist."
+  (templedb-agent--handle-event
+   (list (cons 'type type) (cons 'summary summary) (cons 'data data))))
+
+(ert-deftest templedb-agent-test/status-line-follows-a-turn ()
+  (templedb-agent-test--in-buffer
+    (should (string-match-p "Your turn" (templedb-agent--activity-line)))
+    (templedb-agent-test--event "run.started" "Working")
+    (unwind-protect
+        (progn
+          ;; The start time used to be cleared as it was set.
+          (should templedb-agent--run-start-time)
+          (should (string-match-p "working · Thinking" (templedb-agent--activity-line)))
+          (templedb-agent-test--event "tool.started" "Bash(Wait for the deploy (3 min))"
+                                      '(tool_name . "Bash") '(tool_id . "a") '(tool_limit . 290))
+          (plist-put (car templedb-agent--activity-tools) :start (time-subtract nil 72))
+          (should (string-match-p
+                   "· Wait for the deploy (3 min) · 1m 12s ██░░░░░░░░ of 4m 50s allowed"
+                   (templedb-agent--activity-line)))
+          (templedb-agent-test--event "tool.started" "Read(x.el)"
+                                      '(tool_name . "Read") '(tool_id . "b"))
+          (should (string-match-p "\\+1 more" (templedb-agent--activity-line)))
+          (templedb-agent-test--event "tool.completed" nil '(tool_id . "a"))
+          (should (string-match-p "Running: x.el" (templedb-agent--activity-line)))
+          (templedb-agent-test--event "tool.failed" nil '(tool_id . "b"))
+          (should (string-match-p "Thinking" (templedb-agent--activity-line)))
+          (templedb-agent-test--event "tool.started" "mcp__templedb__templedb_ask_user"
+                                      '(tool_name . "mcp__templedb__templedb_ask_user") '(tool_id . "c"))
+          (should (string-match-p "YOUR answer" (templedb-agent--activity-line))))
+      (templedb-agent-test--event "run.completed" "Done"))
+    (should (string-match-p "Your turn · last turn took" (templedb-agent--activity-line)))
+    (should-not templedb-agent--run-timer)))
+
+(ert-deftest templedb-agent-test/status-line-escapes-percent ()
+  (templedb-agent-test--in-buffer
+    (setq templedb-agent--run-active t)
+    (templedb-agent--activity-note "tool.started" "Bash(Check 50% done)" '((tool_name . "Bash") (tool_id . "a")))
+    (should (string-match-p "50%% done" (templedb-agent--activity-line)))))
+
 (provide 'test-templedb-agent)
 
 ;;; test-templedb-agent.el ends here

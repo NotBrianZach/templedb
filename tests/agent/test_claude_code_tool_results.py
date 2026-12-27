@@ -58,3 +58,18 @@ def test_user_text_is_not_echoed_as_the_reply():
     p = _provider()
     assert _feed(p, "user", "plain prompt") == []
     assert _feed(p, "user", [{"type": "text", "text": "skill body"}]) == []
+
+
+def test_a_command_says_when_it_will_be_stopped():
+    """The Emacs status line draws the wait against this."""
+    def limit(name, tool_input):
+        started, = _feed(_provider(), "assistant", [
+            {"type": "tool_use", "id": "x", "name": name, "input": tool_input}])
+        assert started["type"] == TOOL_STARTED
+        return started["data"]["tool_limit"]
+
+    assert limit("Bash", {"command": "sleep 1", "timeout": 290000}) == 290
+    assert limit("Bash", {"command": "ls"}) == 120
+    assert limit("Bash", {"command": "ls", "run_in_background": True}) is None
+    assert limit("Bash", {"command": "ls", "timeout": "soon"}) is None
+    assert limit("Read", {"file_path": "/x"}) is None

@@ -870,6 +870,14 @@ Unlike `templedb-agent--status', never set from the DB, which can say
 (defvar-local templedb-agent--now-text "" "Now section text.")
 (defvar-local templedb-agent--run-timer nil "Timer for elapsed time display.")
 (defvar-local templedb-agent--run-start-time nil "Start time of current run.")
+(defvar-local templedb-agent--last-run-seconds nil
+  "How long the last run in this buffer took, or nil.")
+(defvar-local templedb-agent--activity-phase 'thinking
+  "What the agent does between tools: `thinking' or `writing'.")
+(defvar-local templedb-agent--activity-since nil
+  "When `templedb-agent--activity-phase' began.")
+(defvar-local templedb-agent--activity-tools nil
+  "Tools running now, oldest first: plists of :id :name :label :start :limit.")
 (defvar-local templedb-agent--selected-files nil
   "Alist of (slug . list-of-file-paths) for selected files context.")
 (defvar-local templedb-agent--vcs-session-id nil
@@ -1045,6 +1053,7 @@ handle on its replacement, orphaning it."
       ("run.started" (setq templedb-agent--run-active t))
       ((or "run.completed" "run.failed" "run.interrupted")
        (setq templedb-agent--run-active nil)))
+    (templedb-agent--activity-note type summary data)
     (pcase type
       ("run.started"
        (setq templedb-agent--run-id (alist-get 'run_id event))
@@ -5110,6 +5119,7 @@ command does not silently undo a filter set from inside the buffer."
                         (or templedb-agent--project "")
                         (or templedb-agent--status "?")
                         (templedb-agent--modeline-section-badge))))
+  (setq header-line-format '(:eval (templedb-agent--activity-line)))
   (use-local-map (make-composed-keymap
                   templedb-agent-mode-map org-mode-map))
   ;; User sections auto-save on idle + kill-buffer, never on run events.
@@ -5126,32 +5136,136 @@ command does not silently undo a filter set from inside the buffer."
 ;;;; Timer
 
 (defun templedb-agent--start-timer ()
-  "Start the elapsed time timer."
-  (setq templedb-agent--run-start-time (current-time))
+  "Start the timer that keeps the status line moving."
+  ;; Stop first: `--stop-timer' clears the start time. The other order
+  ;; cleared the one just set, so no elapsed time was ever shown.
   (templedb-agent--stop-timer)
+  (setq templedb-agent--run-start-time (current-time))
   (let ((buf (current-buffer)))
     (setq templedb-agent--run-timer
           (run-with-timer
            1 1
            (lambda ()
-             (when (and (buffer-live-p buf)
-                        (with-current-buffer buf templedb-agent--run-start-time))
-               (with-current-buffer buf
-                 (let* ((elapsed (float-time (time-subtract (current-time)
-                                                             templedb-agent--run-start-time)))
-                        (mins (floor (/ elapsed 60)))
-                        (secs (floor (mod elapsed 60)))
-                        (time-str (if (> mins 0)
-                                      (format "%dm %ds" mins secs)
-                                    (format "%ds" secs))))
-                   (force-mode-line-update)))))))))
+             (when (buffer-live-p buf)
+               (with-current-buffer buf (force-mode-line-update))))))))
 
 (defun templedb-agent--stop-timer ()
   "Stop the elapsed time timer."
   (when templedb-agent--run-timer
     (cancel-timer templedb-agent--run-timer)
     (setq templedb-agent--run-timer nil))
+  (when templedb-agent--run-start-time
+    (setq templedb-agent--last-run-seconds
+          (float-time (time-since templedb-agent--run-start-time))))
   (setq templedb-agent--run-start-time nil))
+
+;;;; Status line
+;;
+;; One line at the top of the window, whatever is scrolled into view:
+;; whose turn it is, what is running, and for how long. The `Now' section
+;; says some of this, but it scrolls away and never said for how long, so
+;; a five-minute wait and a hang looked the same.
+
+(defun templedb-agent--activity-note (type summary data)
+  "Record what event TYPE, with SUMMARY and DATA, says the agent is doing."
+  (let ((id (alist-get 'tool_id data))
+        (now (current-time)))
+    (cl-flet ((phase (p) (setq templedb-agent--activity-phase p
+                               templedb-agent--activity-since now)))
+      (pcase type
+        ((or "run.started" "run.completed" "run.failed" "run.interrupted")
+         (setq templedb-agent--activity-tools nil)
+         (phase 'thinking))
+        ((or "assistant.started" "assistant.delta")
+         (unless (eq templedb-agent--activity-phase 'writing) (phase 'writing)))
+        ("assistant.completed" (phase 'thinking))
+        ("tool.started"
+         (setq templedb-agent--activity-tools
+               (append templedb-agent--activity-tools
+                       (list (list :id id :name (or (alist-get 'tool_name data) "tool")
+                                   :label (or summary "") :start now
+                                   :limit (alist-get 'tool_limit data))))))
+        ((or "tool.completed" "tool.failed")
+         (setq templedb-agent--activity-tools
+               (cl-remove id templedb-agent--activity-tools
+                          :key (lambda (tool) (plist-get tool :id)) :test #'equal))
+         (unless templedb-agent--activity-tools (phase 'thinking)))))
+    (force-mode-line-update)))
+
+(defun templedb-agent--duration (seconds)
+  "SECONDS as \"45s\", \"3m 05s\" or \"1h 02m\"."
+  (let ((s (max 0 (floor seconds))))
+    (cond ((< s 60) (format "%ds" s))
+          ((< s 3600) (format "%dm %02ds" (/ s 60) (mod s 60)))
+          (t (format "%dh %02dm" (/ s 3600) (/ (mod s 3600) 60))))))
+
+(defun templedb-agent--activity-bar (elapsed limit)
+  "Ten cells showing how much of LIMIT seconds ELAPSED has used."
+  (let ((full (min 10 (floor (* 10 (/ (float elapsed) limit))))))
+    (concat (make-string full ?█) (make-string (- 10 full) ?░))))
+
+(defun templedb-agent--activity-step ()
+  "Return (TEXT . FACE) for the step in progress."
+  (let* ((tool (car templedb-agent--activity-tools))
+         (more (1- (length templedb-agent--activity-tools)))
+         (start (or (plist-get tool :start) templedb-agent--activity-since))
+         (elapsed (if start (float-time (time-since start)) 0))
+         (time (templedb-agent--duration elapsed)))
+    (if (not tool)
+        (cons (format "%s · %s"
+                      (if (eq templedb-agent--activity-phase 'writing) "Writing" "Thinking")
+                      time)
+              'mode-line-emphasis)
+      (let* ((label (plist-get tool :label))
+             (limit (plist-get tool :limit))
+             ;; "Bash(Run the tests)" is written for the tool log.
+             (what (if (string-match "\\`[A-Za-z]+(\\(\\(?:.\\|\n\\)*\\))\\'" label)
+                       (match-string 1 label)
+                     label))
+             (what (truncate-string-to-width
+                    (replace-regexp-in-string "\n.*" "" what) 60 nil nil "…")))
+        (if (string-suffix-p "ask_user" (plist-get tool :name))
+            (cons (format "Waiting for YOUR answer · %s" time) 'warning)
+          (cons (concat
+                 (if (string-match-p "\\`[Ww]ait" what) "" "Running: ")
+                 what " · " time
+                 ;; A limit, not a forecast, so it is named as one.
+                 (when (and (numberp limit) (> limit 0) (>= elapsed 5))
+                   (format " %s of %s allowed"
+                           (templedb-agent--activity-bar elapsed limit)
+                           (templedb-agent--duration limit)))
+                 (when (> more 0) (format " · +%d more" more)))
+                'mode-line-emphasis))))))
+
+(defun templedb-agent--activity-line ()
+  "The status line: whose turn it is, and what is taking the time."
+  (let* ((line
+          (cond
+           (templedb-agent--run-active
+            (let ((step (templedb-agent--activity-step))
+                  (run (if templedb-agent--run-start-time
+                           (float-time (time-since templedb-agent--run-start-time)) 0)))
+              (propertize
+               (format " %s Claude is working · %s · whole turn %s"
+                       ;; Moves once a second: if it stops, so has Emacs.
+                       (aref ["◐" "◓" "◑" "◒"] (mod (floor run) 4))
+                       (car step) (templedb-agent--duration run))
+               'face (cdr step))))
+           ((member templedb-agent--status '("failed" "login_required"))
+            (propertize " ✖ Stopped with an error · see Now below" 'face 'error))
+           ((equal templedb-agent--status "running")
+            " ○ Running in another process")
+           (t
+            (propertize
+             (concat (if (equal templedb-agent--status "interrupted")
+                         " ■ Interrupted · your turn"
+                       " ● Your turn")
+                     (when templedb-agent--last-run-seconds
+                       (format " · last turn took %s"
+                               (templedb-agent--duration templedb-agent--last-run-seconds))))
+             'face 'success)))))
+    ;; A summary may hold a percent sign, which a header line would expand.
+    (replace-regexp-in-string "%" "%%" line t t)))
 
 ;;;; Prompt navigation
 

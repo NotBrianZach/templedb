@@ -731,7 +731,8 @@ class ClaudeCodeProvider(BaseProvider):
                                      summary=summary,
                                      tool_name=tool_name,
                                      tool_id=tool_id,
-                                     tool_input=input_text)
+                                     tool_input=input_text,
+                                     tool_limit=_tool_limit(tool_name, tool_input))
 
                 elif block_type == "tool_result":
                     tool_use_id = block.get("tool_use_id", "")
@@ -890,6 +891,20 @@ def _tool_summary(tool_name, tool_input):
         return f"Agent({tool_input.get('description', '')[:40]})"
     else:
         return tool_name
+
+
+def _tool_limit(tool_name, tool_input):
+    """Seconds after which this tool is stopped, or None if nothing stops it.
+
+    Bash only: 120s unless the call says otherwise. A background command
+    returns at once, so its own limit says nothing about this wait.
+    """
+    if tool_name not in ("Bash", "bash") or tool_input.get("run_in_background"):
+        return None
+    try:
+        return round(float(tool_input.get("timeout") or 120000) / 1000)
+    except (TypeError, ValueError):
+        return None
 
 
 def _tool_input_display(tool_name, tool_input):
