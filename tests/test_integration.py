@@ -3308,6 +3308,105 @@ class TestReportImplementations:
         assert row['confidence'] == 'auto-detected'
         assert row['commit_hash'] == commit_hash
 
+    def _ingest_git_then_reports(self):
+        from cli.commands.entity import EntityCommands
+        import argparse
+        for source in ('git', 'reports'):
+            assert EntityCommands().ingest(
+                argparse.Namespace(source=source)) == 0
+
+    def _motivated(self, env):
+        conn = sqlite3.connect(env["db_path"])
+        rows = conn.execute(
+            """SELECT f.external_ref, t.external_ref
+                 FROM relations r
+                 JOIN entities f ON f.id = r.from_entity_id
+                 JOIN entities t ON t.id = r.to_entity_id
+                WHERE r.kind = 'motivated' AND f.kind = 'Report'"""
+        ).fetchall()
+        conn.close()
+        return rows
+
+    def test_ingest_reads_reports_table_not_files(self, populated_env,
+                                                  capsys):
+        """A markdown report that was never a file is ingested, with its
+        file-era neighbour's project_files row deleted."""
+        commit_hash = 'ABC1234567890DEF'
+        self._seed_commit_and_report(populated_env, commit_hash, 'nothing')
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute("UPDATE project_files SET status='deleted' "
+                     "WHERE file_path='reports/test-report.html'")
+        conn.execute(
+            """INSERT INTO reports (project_id, slug, title, body, format)
+                 SELECT id, 'new-style', 'New Style',
+                        'Shipped in abc1234567.', 'markdown'
+                   FROM projects WHERE slug='testproj'""")
+        conn.commit()
+        conn.close()
+
+        self._ingest_git_then_reports()
+        self._ingest_git_then_reports()  # a rerun must add nothing
+
+        conn = sqlite3.connect(populated_env["db_path"])
+        ents = conn.execute(
+            "SELECT external_ref, label FROM entities WHERE kind='Report' "
+            "ORDER BY external_ref").fetchall()
+        impls = conn.execute(
+            """SELECT ri.report_path, ri.project_slug, ri.commit_hash,
+                      r.slug
+                 FROM report_implementations ri
+                 JOIN reports r ON r.id = ri.report_id""").fetchall()
+        conn.close()
+        assert ents == [('reports/test-report.html', 'Test Report'),
+                        ('testproj/new-style', 'New Style')]
+        assert impls == [('testproj/new-style', 'testproj', commit_hash,
+                          'new-style')]
+        assert self._motivated(populated_env) == [
+            ('testproj/new-style', f'testproj/{commit_hash}')]
+
+    def test_ingest_skips_ambiguous_prefix(self, populated_env, capsys):
+        self._seed_commit_and_report(
+            populated_env, 'abc1234567890def', 'See abc1234.')
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute(
+            """INSERT INTO vcs_commits
+                   (project_id, branch_id, commit_hash, commit_message,
+                    author, commit_timestamp)
+                 SELECT project_id, branch_id, 'ABC1234FFFFFFFFF', 'other',
+                        'test', datetime('now')
+                   FROM vcs_commits WHERE commit_hash='abc1234567890def'""")
+        conn.commit()
+        conn.close()
+        self._ingest_git_then_reports()
+        conn = sqlite3.connect(populated_env["db_path"])
+        n = conn.execute(
+            "SELECT COUNT(*) FROM report_implementations").fetchone()[0]
+        conn.close()
+        assert n == 0
+
+    @pytest.mark.parametrize('confidence,edges', [
+        ('confirmed', 1), ('rejected', 0)])
+    def test_ingest_projects_standing_links(self, populated_env, capsys,
+                                            confidence, edges):
+        """A manual link gets its edge although the body names no commit;
+        a rejected one does not."""
+        from cli.commands.entity import EntityCommands
+        import argparse
+        self._seed_commit_and_report(
+            populated_env, 'abc1234567890def', 'no hash here')
+        assert EntityCommands().report_link(argparse.Namespace(
+            report_path='testproj/test-report', commit='abc1234',
+            message=None)) == 0
+        conn = sqlite3.connect(populated_env["db_path"])
+        conn.execute("UPDATE report_implementations SET confidence=?",
+                     (confidence,))
+        conn.commit()
+        conn.close()
+        self._ingest_git_then_reports()
+        assert self._motivated(populated_env) == [
+            ('reports/test-report.html', 'testproj/abc1234567890def')
+        ] * edges
+
     def test_report_link_confirms(self, populated_env, capsys):
         from cli.commands.entity import EntityCommands
         import argparse

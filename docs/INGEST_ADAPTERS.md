@@ -75,7 +75,7 @@ are from `ingestion_runs` as recorded.
 | `git` | 1.1 | 2 | `vcs_commits`, `vcs_commit_parents`, `vcs_commit_metadata`, `project_files` | 117 | 589 | 2026-10-08 12:05 | **234** |
 | `agent` | 1.1 | 2 | `agent_sessions` | 146 | 349 | 2026-10-08 12:05 | 0 |
 | `intent` | 1.0 | 2 | `edit_intents` | 36 | 343 | 2026-10-08 12:05 | 0 |
-| `reports` | 1.0 | 2 | `project_files` | 114 | 340 | 2026-10-08 12:05 | 0 |
+| `reports` | 1.1 | 2 | `reports`, `vcs_commits` | 114 | 340 | 2026-10-08 12:05 | 0 |
 | `nix` | 1.2 | **1** | `nix-store` (external probe) | 226 | 347 | 2026-10-08 12:05 | 0 |
 | `deploy` | 1.0 | 2 | `deployment_history`, `entities` | 77 | 342 | 2026-10-08 12:05 | 0 |
 | `python` | 1.9 | 2 | `project_files` | **1005** | 366 | 2026-10-08 12:05 | 0 |

@@ -65,7 +65,7 @@ class EntityCommands(Command):
                              # from vcs_commit_parents + metadata (Q4)
         'agent':   '1.1',    # 1.1 emits ToolCall entities too
         'intent':  '1.0',
-        'reports': '1.0',
+        'reports': '1.1',
         'nix':     '1.2',    # 1.2 emits Machine + Generation + spans
         'deploy':  '1.0',
         'python':  '1.17',   # 1.17 bare method-body decorators
@@ -2662,113 +2662,104 @@ WantedBy=timers.target
     def _ingest_reports(self, args) -> int:
         """Ingest Report entities + auto-detect Report ↔ Commit spans.
 
-        Walks reports/ HTML files from the templedb project, creates
-        Report entities, and regex-scans each report for commit hash
-        prefixes ([0-9a-f]{7,40}). For each candidate, verifies the
-        prefix is unique in vcs_commits and if so inserts a
-        report_implementations row with confidence='auto-detected'.
+        Reads the `reports` table, scans each body for commit hash
+        prefixes ([0-9a-f]{7,40}), and records a report_implementations
+        row with confidence='auto-detected' for each prefix that matches
+        exactly one commit. Existing rows are never changed, so human
+        decisions ('confirmed', 'verified', 'rejected') stand.
 
-        Existing 'confirmed' or 'verified' or 'rejected' rows are
-        preserved. Only 'auto-detected' rows can be superseded on
-        rerun.
+        This used to walk reports/*.html in project_files. Once reports
+        moved into their own table those rows were all deleted, and the
+        adapter reported success every hour while reading nothing.
+
+        A report migrated from a file keeps its old path as external_ref,
+        because existing entities and links are keyed on it. Newer
+        reports have no path and use `<project>/<slug>`, the form
+        `reports list` prints and `report link` stores.
         """
-        import re
+        from bisect import bisect_left
         from db_utils import query_all, query_one, execute
         added_e = 0
+        added_r = 0
         added_impls = 0
 
-        # Any project with reports/*.html files. In practice templedb
-        # is the only one, but keeping it general lets other projects
-        # accumulate report archives too.
         reports = query_all(
-            """SELECT pf.file_path, cb.content_text, p.slug AS project_slug
-                 FROM project_files pf
-                 JOIN file_contents fc
-                   ON fc.file_id = pf.id AND fc.is_current = 1
-                 JOIN content_blobs cb
-                   ON cb.hash_sha256 = fc.content_hash
-                 JOIN projects p ON p.id = pf.project_id
-                WHERE pf.status = 'active'
-                  AND pf.file_path LIKE 'reports/%.html'
-                  AND pf.file_path NOT LIKE 'reports/index.html'"""
+            """SELECT r.id, r.title, r.body, p.slug AS project_slug,
+                      COALESCE(r.legacy_path,
+                               p.slug || '/' || r.slug) AS ref
+                 FROM reports r
+                 JOIN projects p ON p.id = r.project_id
+                ORDER BY r.id"""
         )
 
-        _HEX_RE = re.compile(r'\b([0-9a-fA-F]{7,40})\b')
+        # Sorted, so a prefix lookup is a bisect, not a scan of
+        # vcs_commits for every hex-looking word in every report.
+        commits = sorted(
+            (c['commit_hash'].lower(), c['commit_hash'])
+            for c in query_all("SELECT commit_hash FROM vcs_commits")
+        )
+
+        def unique_commit(prefix):
+            i = bisect_left(commits, (prefix,))
+            hits = [h for low, h in commits[i:i + 2]
+                    if low.startswith(prefix)]
+            return hits[0] if len(hits) == 1 else None
+
+        hex_re = re.compile(r'\b([0-9a-fA-F]{7,40})\b')
 
         for r in reports:
-            eref = r['file_path']
-            # Extract a nice label from <title> if present.
-            m = re.search(r'<title>([^<]+)</title>',
-                          r['content_text'] or '', re.IGNORECASE)
-            label = m.group(1).strip() if m else eref
-            if self._upsert_entity('Report', eref, 'author', label=label):
+            if self._upsert_entity('Report', r['ref'], 'author',
+                                   label=r['title']):
                 added_e += 1
 
-            # Auto-detect commit references. Deduplicate by hash prefix
-            # per report so a report that mentions the same commit
-            # 5 times only produces one impl row.
-            seen = set()
-            for match in _HEX_RE.finditer(r['content_text'] or ''):
-                candidate = match.group(1).lower()
-                # Filter out short hex substrings that are unlikely to
-                # be commit hashes (color codes, content hashes, etc.).
-                if len(candidate) < 7:
+            for candidate in sorted({m.lower() for m in
+                                     hex_re.findall(r['body'] or '')}):
+                commit_hash = unique_commit(candidate)
+                if not commit_hash:
                     continue
-                if candidate in seen:
-                    continue
-                seen.add(candidate)
-
-                # Prefix-match against vcs_commits. If exactly one
-                # match, we're confident. If zero or many, skip.
-                matches = query_all(
-                    """SELECT c.commit_hash, p.slug
-                         FROM vcs_commits c
-                         JOIN vcs_branches b ON b.id = c.branch_id
-                         JOIN projects p     ON p.id = b.project_id
-                        WHERE LOWER(c.commit_hash) LIKE ? || '%'
-                        LIMIT 2""",
-                    (candidate,),
-                )
-                if len(matches) != 1:
-                    continue
-                mrow = matches[0]
-
-                # Insert impl row, respecting existing confirmed/rejected.
-                existing = query_one(
-                    """SELECT id, confidence FROM report_implementations
-                        WHERE report_path = ? AND commit_hash = ?""",
-                    (r['file_path'], mrow['commit_hash']),
-                )
-                if existing:
-                    # Never overwrite a human decision.
-                    if existing['confidence'] in (
-                        'confirmed', 'verified', 'rejected'
-                    ):
-                        continue
-                    # Auto-detected duplicate — leave it as-is.
+                # By report_id as well as path: `report link` stores
+                # whichever form of the path the user typed.
+                if query_one(
+                    """SELECT id FROM report_implementations
+                        WHERE commit_hash = ?
+                          AND (report_id = ? OR report_path = ?)""",
+                    (commit_hash, r['id'], r['ref']),
+                ):
                     continue
                 execute(
                     """INSERT INTO report_implementations
                            (report_path, project_slug, commit_hash,
-                            confidence)
-                         VALUES (?, ?, ?, 'auto-detected')""",
-                    (r['file_path'], r['project_slug'], mrow['commit_hash']),
+                            confidence, report_id)
+                         VALUES (?, ?, ?, 'auto-detected', ?)""",
+                    (r['ref'], r['project_slug'], commit_hash, r['id']),
                 )
                 added_impls += 1
 
-                # Also add the graph relation for cross-authority queries.
-                from_id = self._entity_id('Report', r['file_path'])
-                to_id = self._entity_id(
-                    'Commit', f"{mrow['slug']}/{mrow['commit_hash']}"
-                )
-                if from_id and to_id:
-                    self._upsert_relation(
-                        from_id, 'motivated', to_id, 'author'
-                    )
+        # Project every standing link, not only those found above. Links
+        # made by `report link`, or detected before their Commit entity
+        # existed, otherwise never get an edge.
+        for link in query_all(
+            """SELECT DISTINCT COALESCE(r.legacy_path,
+                                        rp.slug || '/' || r.slug) AS ref,
+                      cp.slug || '/' || c.commit_hash AS commit_ref
+                 FROM report_implementations ri
+                 JOIN reports r      ON r.id = ri.report_id
+                 JOIN projects rp    ON rp.id = r.project_id
+                 JOIN vcs_commits c  ON c.commit_hash = ri.commit_hash
+                 JOIN vcs_branches b ON b.id = c.branch_id
+                 JOIN projects cp    ON cp.id = b.project_id
+                WHERE ri.confidence != 'rejected'"""
+        ):
+            if entity_projection.link(
+                self._entity_id('Report', link['ref']), 'motivated',
+                self._entity_id('Commit', link['commit_ref']), 'author',
+            ).inserted:
+                added_r += 1
 
         print(f"✓ ingest reports: +{added_e} entities, "
+              f"+{added_r} relations, "
               f"+{added_impls} auto-detected impl link(s)")
-        self._last_counts = {'e': added_e, 'r': 0, 'x': added_impls}
+        self._last_counts = {'e': added_e, 'r': added_r, 'x': added_impls}
         return 0
 
     # ==== REPORT LINKS ========================================================
