@@ -315,6 +315,18 @@ find $BACKUP_DIR -name "templedb-*.sqlite" -mtime +30 -delete
 echo "Backup complete: templedb-$DATE.sqlite"
 ```
 
+## When an Upload Fails
+
+`templedb storage backup gcs` records each attempt. If the latest one failed,
+or was killed before finishing, `templedb summary`, `templedb doctor entities`
+(`offsite_backup_is_recent`) and the GUI dashboard say so and give the reason.
+The next successful upload clears it.
+
+```bash
+systemctl --user start templedb-backup.service        # retry now
+journalctl --user -u templedb-backup.service -n 50    # full error
+```
+
 ## Backup Verification
 
 ```bash

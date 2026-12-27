@@ -75,6 +75,7 @@ package-dir = {"" = "src"}
 # Standalone top-level modules under src/ that are imported flat (e.g. nixos_generator).
 # These are NOT auto-discovered by packages.find, so they must be listed explicitly.
 py-modules = [
+    "backup_attempt",
     "cathedral_compression",
     "cathedral_export",
     "cathedral_format",

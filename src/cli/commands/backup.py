@@ -49,6 +49,21 @@ def _record_backup(backup_path: Path, provider: str, size_bytes: int):
         logger.warning(f"Failed to record backup history: {e}")
 
 
+class _StderrTee:
+    """Pass stderr through while keeping a copy of what was written."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.text = ""
+
+    def write(self, s):
+        self.text += s
+        return self._stream.write(s)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 class BackupCommands(Command):
     """Unified backup command handlers"""
 
@@ -723,6 +738,29 @@ class BackupCommands(Command):
 
 
     def gcs_push(self, args) -> int:
+        """Upload a backup to GCS and record whether the attempt worked.
+
+        The record is what makes a failure visible in `summary`, `doctor
+        entities` and the dashboard; see backup_attempt.
+        """
+        import contextlib
+        import backup_attempt
+
+        backup_attempt.started()
+        err = _StderrTee(sys.stderr)
+        try:
+            with contextlib.redirect_stderr(err):
+                rc = self._gcs_push(args)
+        except BaseException as e:
+            backup_attempt.failed(f"{type(e).__name__}: {e}")
+            raise
+        if rc == 0:
+            backup_attempt.succeeded()
+        else:
+            backup_attempt.failed(err.text)
+        return rc
+
+    def _gcs_push(self, args) -> int:
         """Upload backup to GCS using credentials stored in the DB.
 
         DO NOT merge this into `cloud push --provider gcs`. It looks like

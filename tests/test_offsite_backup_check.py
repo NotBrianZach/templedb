@@ -178,3 +178,82 @@ class TestLocalBackupBudget:
         assert "2 .sqlite backup(s)" in issues[0]
         assert "storage backup prune" in issues[0], "must name the fix"
         assert "--apply" in issues[0]
+
+
+class TestFailedAttempt:
+    """A failed upload is reported at once, not after the 48h budget."""
+
+    @pytest.fixture(autouse=True)
+    def attempt_dir(self, backup_db, monkeypatch, tmp_path):
+        import config
+        monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "t.sqlite"))
+        _clear()
+        _add(6, "gcs:templedb-backups-poink")
+
+    @staticmethod
+    def _push(monkeypatch, outcome):
+        from cli.commands.backup import BackupCommands
+        monkeypatch.setattr(BackupCommands, "_gcs_push", outcome)
+        return BackupCommands().gcs_push(None)
+
+    def test_exception_is_recorded_and_still_raised(self, backup_db,
+                                                    monkeypatch):
+        """The shape of all five real failures: DNS, after the copy."""
+        def dns(self, args):
+            raise ConnectionError("Failed to resolve oauth2.googleapis.com")
+        with pytest.raises(ConnectionError):
+            self._push(monkeypatch, dns)
+        issues = _run(backup_db)
+        assert len(issues) == 1
+        assert "Failed to resolve oauth2.googleapis.com" in issues[0]
+        assert "systemctl --user start templedb-backup" in issues[0]
+
+    def test_error_exit_keeps_reason_and_stderr(self, backup_db, monkeypatch,
+                                                capsys):
+        def http(self, args):
+            print("GCS upload failed: HTTP 403", file=sys.stderr)
+            return 1
+        assert self._push(monkeypatch, http) == 1
+        assert "HTTP 403" in capsys.readouterr().err
+        assert "HTTP 403" in _run(backup_db)[0]
+
+    def test_success_clears_an_earlier_failure(self, backup_db, monkeypatch):
+        self._push(monkeypatch, lambda self, args: 1)
+        assert _run(backup_db)
+        assert self._push(monkeypatch, lambda self, args: 0) == 0
+        assert _run(backup_db) == []
+
+    def test_killed_run_is_reported_but_a_running_one_is_not(
+            self, backup_db, monkeypatch):
+        import backup_attempt
+        backup_attempt.started()
+        assert _run(backup_db) == []
+        monkeypatch.setattr(backup_attempt, "UNFINISHED_AFTER_SECONDS", -1)
+        assert "never finished" in _run(backup_db)[0]
+
+    def test_stale_and_failed_are_both_reported(self, backup_db, monkeypatch):
+        _clear()
+        _add(80, "gcs:templedb-backups-poink")
+        self._push(monkeypatch, lambda self, args: 1)
+        assert len(_run(backup_db)) == 2
+
+    def test_unwritable_record_does_not_stop_the_backup(
+            self, backup_db, monkeypatch, tmp_path):
+        (tmp_path / "backups").write_text("a file where the directory goes")
+        assert self._push(monkeypatch, lambda self, args: 0) == 0
+
+    def test_dashboard_shows_the_failure(self, backup_db, monkeypatch):
+        import backup_attempt
+        try:
+            from fastapi import Form  # noqa: F401
+        except ImportError:
+            pytest.skip("the dev shell has no FastAPI")
+        from gui_pages import dashboard
+        backup_attempt.failed("HTTP <403>")
+        assert "HTTP &lt;403&gt;" in _html(dashboard)
+
+
+def _html(dashboard):
+    route = next(r for r in dashboard.router.routes if r.path == "/")
+    page = route.endpoint()
+    return page if isinstance(page, str) else page.body.decode()

@@ -104,6 +104,17 @@ class SummaryCommand(Command):
         # failing" read in causal order.
         self._print_systemd()
 
+        # --- Failed backup ---
+        # Read directly instead of waiting for the next doctor run, and
+        # silent when the last backup worked.
+        import backup_attempt
+        problem = backup_attempt.problem()
+        if problem:
+            print()
+            print(_c("── Backups ──", 'accent'))
+            print(f"  {_c('✗', 'red')} {problem}")
+            print(f"    {_c('retry: systemctl --user start templedb-backup.service', 'muted')}")
+
         # --- Doctor invariants ---
         print()
         print(_c("── Doctor invariants (latest results) ──", 'accent'))

@@ -200,6 +200,10 @@ def root():
     last_backup = query_one("SELECT backed_up_at FROM backup_history ORDER BY backed_up_at DESC LIMIT 1") if _backup_history_exists() else None
     if not last_backup:
         alerts.append("No backups recorded")
+    import backup_attempt
+    backup_problem = backup_attempt.problem()
+    if backup_problem:
+        alerts.append(backup_problem[0].upper() + backup_problem[1:])
 
     try:
         from migrator import Migrator

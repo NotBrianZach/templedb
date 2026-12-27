@@ -6081,11 +6081,24 @@ WantedBy=timers.target
         machine that was off overnight, is not a fault. Two missed
         firings is.
 
-        Passive by design -- reads `backup_history` and nothing else. It
+        A failed or unfinished latest attempt is reported at once, from
+        the record `backup_attempt` keeps. The 48 hours are for a timer
+        that did not fire, where there is no attempt to report on.
+
+        Passive by design -- reads `backup_history` and that record. It
         cannot tell you the object is still in the bucket; that is a
         network question and belongs in `reconcile`.
         """
+        import backup_attempt
         from db_utils import query_one
+
+        issues = []
+        problem = backup_attempt.problem()
+        if problem:
+            issues.append(
+                f"{problem}. Retry with `systemctl --user start "
+                f"templedb-backup.service`; details in `journalctl --user "
+                f"-u templedb-backup.service -n 50`")
 
         row = query_one(
             """SELECT backed_up_at, provider,
@@ -6109,14 +6122,14 @@ WantedBy=timers.target
             #
             # The failure this guards is "backups were working and
             # stopped", which the staleness branch below covers.
-            return []
+            return issues
 
         age = row['age_hours'] or 0
         if age <= self.OFFSITE_BACKUP_MAX_AGE_HOURS:
-            return []
+            return issues
 
         mb = (row['size_bytes'] or 0) / 1e6
-        return [
+        return issues + [
             f"last off-machine backup was {age}h ago "
             f"({row['backed_up_at']}, {row['provider']}, {mb:.0f} MB) — "
             f"over the {self.OFFSITE_BACKUP_MAX_AGE_HOURS}h budget, so at "
