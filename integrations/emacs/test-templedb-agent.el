@@ -889,6 +889,31 @@ unclaimed so the next redelivery can still prompt."
       (templedb-agent-roster-next-attention)
       (should (= 4 (templedb-agent--roster-session-at-point))))))
 
+(ert-deftest templedb-agent-test/roster-shows-what-a-running-session-is-doing ()
+  "The step has its own line, which still belongs to its session."
+  (with-temp-buffer
+    (templedb-agent-roster-mode)
+    (templedb-agent--roster-render
+     '((counts . ((working . 2)))
+       (rows . [((id . 1) (project_slug . "p") (bucket . "working") (title . "work")
+                 (step . ((text . "Running: Build") (seconds . 9) (limit)))
+                 (reason . "Running: Build · 9s · turn 1m 02s") (stalled . :json-false))
+                ((id . 2) (project_slug . "p") (bucket . "working") (title . "new")
+                 (step) (reason . "working"))])))
+    (should (= 1 (templedb-agent--roster-session-at-point)))
+    (should-not (string-match-p "Running" (thing-at-point 'line t)))
+    (forward-line 1)
+    (should (string-match-p "◐ Running: Build · 9s · turn 1m 02s$"
+                            (string-trim-right (thing-at-point 'line t))))
+    (should (= 1 (templedb-agent--roster-session-at-point)))
+    ;; Movement goes from session to session, in both directions.
+    (templedb-agent-roster-next)
+    (should (= 2 (templedb-agent--roster-session-at-point)))
+    (should (string-match-p "working" (thing-at-point 'line t)))
+    (templedb-agent-roster-previous)
+    (should (templedb-agent--roster-on-row-p))
+    (should (= 1 (templedb-agent--roster-session-at-point)))))
+
 (ert-deftest templedb-agent-test/roster-empty-state-is-visible ()
   "A filtered-to-empty cockpit must not render as a mysteriously blank buffer."
   (with-temp-buffer

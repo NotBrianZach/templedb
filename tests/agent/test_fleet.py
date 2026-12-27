@@ -178,6 +178,72 @@ class TestClassify(unittest.TestCase):
         self.assertIsNone(got["age_seconds"])
 
 
+class TestStep(unittest.TestCase):
+    """What a running session is doing, as the roster shows it."""
+
+    def event(self, kind, tool_id=None, summary=None, name="Bash", limit=None,
+              **ago):
+        return {"event_type": kind, "tool_id": tool_id, "summary": summary,
+                "tool_name": name, "tool_limit": limit,
+                "created_at": stamp(**(ago or {"seconds": 0}))}
+
+    def reason(self, *events, **overrides):
+        from agent.store import classify_fleet_row, describe_step
+        overrides.setdefault("last_event_at", events[-1]["created_at"])
+        return classify_fleet_row(
+            row(status="running", step=describe_step(events, NOW),
+                run_started_at=stamp(minutes=5, seconds=10), **overrides),
+            now=NOW)
+
+    def test_a_command_shows_its_time_its_limit_and_the_turn(self):
+        got = self.reason(self.event("tool.started", "a", "Bash(Run the tests (all))",
+                                     limit=290, seconds=72))
+        self.assertEqual(got["reason"], "Running: Run the tests (all) · 1m 12s "
+                         "██░░░░░░░░ of 4m 50s allowed · turn 5m 10s")
+
+    def test_a_finished_or_failed_tool_is_not_the_step(self):
+        got = self.reason(self.event("tool.started", "a", "Bash(One)", seconds=9),
+                          self.event("tool.started", "b", "Bash(Two)", seconds=8),
+                          self.event("tool.failed", "a", seconds=4))
+        self.assertTrue(got["reason"].startswith("Running: Two · 8s"))
+        got = self.reason(self.event("tool.started", "a", "Bash(One)", seconds=9),
+                          self.event("tool.completed", "a", seconds=4))
+        self.assertTrue(got["reason"].startswith("Thinking · 4s"))
+
+    def test_tools_running_together_are_counted(self):
+        got = self.reason(self.event("tool.started", "a", "Bash(One)", seconds=2),
+                          self.event("tool.started", "b", "Read(x.py)", name="Read"))
+        self.assertIn("Running: One (+1 more) · 2s", got["reason"])
+
+    def test_a_long_command_inside_its_limit_is_not_stalled(self):
+        """It says nothing until it ends, which is not the provider dying."""
+        event = self.event("tool.started", "a", "Bash(Build)", limit=600, minutes=5)
+        self.assertFalse(self.reason(event)["stalled"])
+        event = self.event("tool.started", "a", "Bash(Build)", limit=120, minutes=5)
+        got = self.reason(event)
+        self.assertTrue(got["stalled"])
+        self.assertIn("last seen Running: Build", got["reason"])
+
+    def test_silence_without_a_limit_is_still_stalled(self):
+        event = self.event("tool.started", "a", "Agent(Look)", name="Agent", minutes=5)
+        self.assertTrue(self.reason(event)["stalled"])
+
+    def test_a_question_and_a_wait_read_as_what_they_are(self):
+        got = self.reason(self.event("tool.started", "a", "mcp__templedb__templedb_ask_user",
+                                     name="mcp__templedb__templedb_ask_user"))
+        self.assertIn("Waiting for your answer", got["reason"])
+        got = self.reason(self.event("tool.started", "a", "Bash(Wait for the deploy)"))
+        self.assertTrue(got["reason"].startswith("Wait for the deploy · 0s"))
+
+    def test_a_label_cut_short_loses_its_wrapper_too(self):
+        got = self.reason(self.event("tool.started", "a", "Bash(cat > notes <<'E'"))
+        self.assertTrue(got["reason"].startswith("Running: cat > notes <<'E' · 0s"))
+
+    def test_no_events_yet_falls_back(self):
+        from agent.store import describe_step
+        self.assertIsNone(describe_step([], NOW))
+
+
 class TestErrorGist(unittest.TestCase):
 
     def test_keeps_first_clause(self):
@@ -253,6 +319,24 @@ class TestFleetQuery(unittest.TestCase):
         hit = next(r for r in rows if r['id'] == session['id'])
         self.assertEqual(hit['bucket'], 'needs_input')
         self.assertEqual(hit['live_asks'], 1)
+
+    def test_a_running_row_carries_its_step_from_the_event_log(self):
+        from agent.store import (create_session, update_session_status,
+                                 create_run, add_event, fleet)
+        session = create_session('fake')
+        run = create_run(session['id'])
+        update_session_status(session['id'], 'running')
+        add_event(run['id'], 'run.started', 'Working')
+        for tool_id, label in (('a', 'Bash(Old)'), ('b', 'Bash(Build it)')):
+            add_event(run['id'], 'tool.started', label,
+                      {'tool_id': tool_id, 'tool_name': 'Bash', 'tool_limit': 120})
+        add_event(run['id'], 'tool.completed', 'Bash(Old)', {'tool_id': 'a'})
+
+        rows = fleet(include_test_providers=True)['rows']
+        hit = next(r for r in rows if r['id'] == session['id'])
+        self.assertEqual(hit['step']['limit'], 120)
+        self.assertTrue(hit['reason'].startswith('Running: Build it · '),
+                        hit['reason'])
 
     def test_expire_stale_asks_only_touches_old_rows(self):
         from agent.store import (create_session, create_pending_ask,

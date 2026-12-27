@@ -6,6 +6,7 @@ Uses db_utils for connection pooling and transactions.
 import json
 import logging
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -1491,6 +1492,94 @@ def fleet_rows(project_id=None, newer_than_days=None, limit=200,
     return query_all(sql, tuple(params))
 
 
+# How far back to look for a tool that has started and not finished. A step
+# older than this many events has been overtaken by everything since.
+STEP_EVENT_WINDOW = 200
+
+
+def open_step(run_id, now=None):
+    """What a running turn is doing, read from its events.
+
+    From the database rather than from an Emacs buffer, so it is the same for
+    a session running in another process, and the CLI, Emacs and GUI agree.
+    Returns `describe_step`'s dict, or None when the run has no events.
+    """
+    events = query_all(
+        """SELECT event_type, summary, created_at,
+                  json_extract(payload_json, '$.tool_id')    AS tool_id,
+                  json_extract(payload_json, '$.tool_name')  AS tool_name,
+                  json_extract(payload_json, '$.tool_limit') AS tool_limit
+             FROM (SELECT * FROM agent_events WHERE run_id = ?
+                    ORDER BY sequence_number DESC LIMIT ?)
+            ORDER BY sequence_number""",
+        (run_id, STEP_EVENT_WINDOW))
+    return describe_step(events, now)
+
+
+def describe_step(events, now=None):
+    """The step in progress, from EVENTS oldest first. Pure.
+
+    Keys: `text` (for display, no timing), `seconds` so far, `limit` in
+    seconds or None. Worded like the status line in templedb-agent.el, which
+    knows a little more: text being written is not stored as events, so here
+    everything between tools is "Thinking".
+    """
+    running, last = {}, None
+    for event in events:
+        kind, last = event["event_type"], event["created_at"]
+        if kind == "tool.started":
+            running[event["tool_id"]] = event
+        elif kind in ("tool.completed", "tool.failed"):
+            running.pop(event["tool_id"], None)
+    if last is None:
+        return None
+    if not running:
+        return {"text": "Thinking", "seconds": _age_seconds(last, now),
+                "limit": None}
+    tool = next(iter(running.values()))
+    name = tool["tool_name"] or "tool"
+    label = (tool["summary"] or name).split("\n")[0]
+    # "Bash(Run the tests)" is written for the tool log, which may also cut a
+    # long one short of its closing bracket.
+    label = re.sub(r"^[A-Za-z]+\((.*?)\)?$", r"\1", label) or name
+    if len(label) > 44:
+        label = label[:43] + "…"
+    if name.endswith("ask_user"):
+        text = "Waiting for your answer"
+    elif label.lower().startswith("wait"):
+        text = label
+    else:
+        text = f"Running: {label}"
+    if len(running) > 1:
+        text += f" (+{len(running) - 1} more)"
+    return {"text": text, "seconds": _age_seconds(tool["created_at"], now),
+            "limit": tool["tool_limit"]}
+
+
+def _duration(seconds):
+    """`72` -> `'1m 12s'`. The status line's format, finer than `_humanize_age`."""
+    s = int(seconds or 0)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m {s % 60:02d}s"
+    return f"{s // 3600}h {s % 3600 // 60:02d}m"
+
+
+def _step_label(step, turn_seconds=None):
+    """One line for a step: what, how long, how long it may take, whole turn."""
+    parts = [step["text"], _duration(step["seconds"])]
+    limit = step.get("limit")
+    if limit and (step["seconds"] or 0) >= 5:
+        # A limit, not a forecast, so it is named as one.
+        full = min(10, int(10 * step["seconds"] / limit))
+        parts[1] += (f" {'█' * full}{'░' * (10 - full)}"
+                     f" of {_duration(limit)} allowed")
+    if turn_seconds is not None:
+        parts.append(f"turn {_duration(turn_seconds)}")
+    return " · ".join(parts)
+
+
 def _age_seconds(stamp, now=None):
     """Seconds since a `YYYY-MM-DD HH:MM:SS` UTC stamp, or None."""
     if not stamp:
@@ -1517,7 +1606,8 @@ def classify_fleet_row(row, stall_seconds=FLEET_STALL_SECONDS,
          that deadline is not blocking anything — see
          `FLEET_ASK_DEADLINE_SECONDS` — so it only annotates the row;
       2. 'running' with a dead heartbeat is `working` but flagged stalled,
-         never silently dropped into `done`;
+         never silently dropped into `done`. A command still inside its
+         own time limit is expected to be quiet, so it is not stalled;
       3. failed/cancelled/interrupted is `attention`, not `done` — an
          interrupted run may be resumable and should not look finished.
          Whether it *actually* is comes from `_row_resumable`, not from
@@ -1548,9 +1638,18 @@ def classify_fleet_row(row, stall_seconds=FLEET_STALL_SECONDS,
         bucket, reason = BUCKET_NEEDS_INPUT, ", ".join(parts)
     elif status == "running":
         bucket = BUCKET_WORKING
-        if beat is not None and beat > stall_seconds:
+        step = row.get("step")
+        # Half a minute's grace: the result arrives after the limit runs out.
+        in_limit = bool(step and step.get("limit")
+                        and (step["seconds"] or 0) <= step["limit"] + 30)
+        if beat is not None and beat > stall_seconds and not in_limit:
             stalled = True
             reason = f"no event for {_humanize_age(beat)} — provider may be gone"
+            if step and step["text"] != "Thinking":
+                reason += f" · last seen {step['text']}"
+        elif step:
+            reason = _step_label(step,
+                                 _age_seconds(row.get("run_started_at"), now))
         else:
             reason = "working"
     elif status in ("failed", "cancelled"):
@@ -1821,6 +1920,8 @@ def fleet(project_id=None, newer_than_days=None, limit=200,
                           ask_deadline_seconds=ask_deadline_seconds,
                           include_test_providers=include_test_providers):
         row = dict(row)
+        if row.get("status") == "running" and row.get("run_id"):
+            row["step"] = open_step(row["run_id"], now)
         row.update(classify_fleet_row(row, stall_seconds=stall_seconds,
                                       idle_days=idle_days, now=now))
         row["age_label"] = _humanize_age(row.get("age_seconds"))

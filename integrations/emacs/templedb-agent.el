@@ -3229,8 +3229,12 @@ and `with-temp-buffer' below would not see it."
 ;;; Rendering
 
 (defun templedb-agent--roster-row-line (row)
-  "Return the display line for ROW, carrying its data as text properties."
+  "Return the display text for ROW, carrying its data as text properties.
+A running session gets a second line saying what it is doing: beside the
+title it would run off the window, and the time is at its end."
   (let* ((id (alist-get 'id row))
+         (step (and (equal (alist-get 'bucket row) "working")
+                    (alist-get 'step row)))
          (title (replace-regexp-in-string
                  "[\n\t]+" " " (or (alist-get 'title row) "(untitled)")))
          (badges (string-join
@@ -3246,11 +3250,17 @@ and `with-temp-buffer' below would not see it."
                        (or (alist-get 'project_slug row) "-")
                        (or (alist-get 'age_label row) "")
                        (truncate-string-to-width title 44 nil nil "…")
-                       reason
+                       (if step "" reason)
                        (if (string-empty-p badges) "" (concat "  " badges)))))
-    (propertize line
-                'templedb-session-id id
-                'templedb-roster-row row)))
+    (concat
+     (propertize line
+                 'templedb-session-id id
+                 'templedb-roster-row row)
+     (when step
+       (propertize (concat "\n        ◐ " reason)
+                   'face (if (eq (alist-get 'stalled row) t) 'warning
+                           'mode-line-emphasis)
+                   'templedb-roster-step-of row)))))
 
 (defun templedb-agent--roster-badge (letter n)
   "Return \"LETTER:N\" when N is a positive count, else nil."
@@ -3330,12 +3340,17 @@ and `with-temp-buffer' below would not see it."
 ;;; Point helpers
 
 (defun templedb-agent--roster-session-at-point ()
-  "Session id on the current line, or nil."
+  "Session id on the current line, or on the row this line belongs to, or nil."
+  (alist-get 'id (templedb-agent--roster-row-at-point)))
+
+(defun templedb-agent--roster-on-row-p ()
+  "Non-nil on the first line of a session row, where movement should stop."
   (get-text-property (line-beginning-position) 'templedb-session-id))
 
 (defun templedb-agent--roster-row-at-point ()
-  "Full roster row alist on the current line, or nil."
-  (get-text-property (line-beginning-position) 'templedb-roster-row))
+  "Full roster row alist for the current line, or nil."
+  (or (get-text-property (line-beginning-position) 'templedb-roster-row)
+      (get-text-property (line-beginning-position) 'templedb-roster-step-of)))
 
 (defun templedb-agent--roster-require-session ()
   "Session id on the current line, or signal."
@@ -3347,9 +3362,9 @@ and `with-temp-buffer' below would not see it."
   (interactive)
   (let ((start (point)))
     (forward-line 1)
-    (while (and (not (eobp)) (not (templedb-agent--roster-session-at-point)))
+    (while (and (not (eobp)) (not (templedb-agent--roster-on-row-p)))
       (forward-line 1))
-    (unless (templedb-agent--roster-session-at-point)
+    (unless (templedb-agent--roster-on-row-p)
       (goto-char start))))
 
 (defun templedb-agent-roster-previous ()
@@ -3357,9 +3372,9 @@ and `with-temp-buffer' below would not see it."
   (interactive)
   (let ((start (point)))
     (forward-line -1)
-    (while (and (not (bobp)) (not (templedb-agent--roster-session-at-point)))
+    (while (and (not (bobp)) (not (templedb-agent--roster-on-row-p)))
       (forward-line -1))
-    (unless (templedb-agent--roster-session-at-point)
+    (unless (templedb-agent--roster-on-row-p)
       (goto-char start))))
 
 (defun templedb-agent-roster-next-attention ()

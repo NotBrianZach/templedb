@@ -217,7 +217,7 @@ def agent_sessions_list(status: str = "", project: str = "",
             f'{" · " + html.escape(r["model"]) if r["model"] else ""}</div>'
             f'</td>'
             f'<td>{_bucket_pill(cls.get("bucket"), cls.get("stalled")) if cls else "—"}'
-            f'<div class="sess-muted">{html.escape(reason[:48])}</div></td>'
+            f'<div class="sess-muted">{html.escape(reason[:110])}</div></td>'
             f'<td>{_pill(r["status"])}</td>'
             f'<td class="sess-muted">{html.escape(r["provider_name_col"] or "?")}</td>'
             f'<td class="sess-muted">'
