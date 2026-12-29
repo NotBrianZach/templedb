@@ -132,6 +132,9 @@ def test_project_slug_scopes_the_derived_path():
 class _Tracker:
     """Stand-in for DeploymentTrackingService; records nothing useful."""
 
+    def default_branch_head(self, project_id):
+        return "ABCD1234"
+
     def start_deployment(self, **kw):
         return 1
 

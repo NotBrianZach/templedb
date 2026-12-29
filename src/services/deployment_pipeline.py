@@ -249,34 +249,63 @@ class DeploymentPipelineService:
     # Rollback
     # ------------------------------------------------------------------
 
+    def rollback_target(self, project_id: int, target: str) -> Optional[Dict]:
+        """The deployment a rollback goes to: the last good one before the newest attempt.
+
+        After a failed deploy that is the one still meant to be running. Dry
+        runs are recorded as successes and are not deployments.
+        """
+        return self.query_one("""
+            SELECT * FROM deployment_history
+            WHERE project_id = ? AND target_name = ? AND status = 'success'
+              AND COALESCE(error_message, '') <> 'dry run'
+              AND id < (SELECT MAX(id) FROM deployment_history
+                        WHERE project_id = ? AND target_name = ?
+                          AND COALESCE(error_message, '') <> 'dry run')
+            ORDER BY id DESC LIMIT 1
+        """, (project_id, target, project_id, target))
+
     def rollback(self, project_slug: str, target: str,
                  to_deployment_id: Optional[int] = None,
                  reason: Optional[str] = None) -> Dict:
-        """Roll back to a previous successful deployment.
+        """Deploy the commit an earlier successful deployment shipped.
 
-        Restores environment variables from the snapshot and re-deploys
-        using the previous deployment's cathedral export.
+        This used to deploy the current code and then write the old commit's
+        hash on the new history row. Everything that would stop the old code
+        from being deployed is checked before anything is changed.
         """
+        from services.app_deploy_service import AppDeployService
+        from services.context import ServiceContext
+
+        def refuse(message):
+            return {'success': False, 'message': message}
+
         project = self.query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
         if not project:
-            return {'success': False, 'message': f'Project not found: {project_slug}'}
+            return refuse(f'Project not found: {project_slug}')
 
-        # Find the deployment to roll back to
         if to_deployment_id:
             prev = self.query_one("""
                 SELECT * FROM deployment_history
-                WHERE id = ? AND project_id = ? AND status = 'success'
-            """, (to_deployment_id, project['id']))
+                WHERE id = ? AND project_id = ? AND target_name = ? AND status = 'success'
+            """, (to_deployment_id, project['id'], target))
         else:
-            # Find the most recent successful deployment before the latest
-            prev = self.query_one("""
-                SELECT * FROM deployment_history
-                WHERE project_id = ? AND target_name = ? AND status = 'success'
-                ORDER BY started_at DESC LIMIT 1 OFFSET 1
-            """, (project['id'], target))
-
+            prev = self.rollback_target(project['id'], target)
         if not prev:
-            return {'success': False, 'message': 'No previous successful deployment found to roll back to'}
+            return refuse('No previous successful deployment found to roll back to')
+        if AppDeployService().get_config(project_slug):
+            return refuse(
+                f"{project_slug} is deployed by 'templedb deploy project', which ships its published "
+                "checkout and cannot ship an older commit. Use the platform's own rollback, or commit "
+                "the reversal, publish and deploy.")
+        if not prev.get('commit_hash'):
+            return refuse(f"Deployment #{prev['id']} did not record which commit it shipped. "
+                          "Name one with 'templedb deploy run --commit'.")
+        deploy_service = ServiceContext().get_deployment_service()
+        try:
+            deploy_service.files_at_commit(project['id'], prev['commit_hash'])
+        except Exception as e:
+            return refuse(f"Deployment #{prev['id']} cannot be rebuilt: {e}")
 
         logger.info(f"Rolling back {project_slug}@{target} to deployment #{prev['id']}")
 
@@ -296,26 +325,22 @@ class DeploymentPipelineService:
             except (json.JSONDecodeError, TypeError):
                 logger.warning("  Could not restore environment snapshot")
 
-        # Re-deploy
-        from services.context import ServiceContext
-        ctx = ServiceContext()
-        deploy_service = ctx.get_deployment_service()
-
         try:
             result = deploy_service.deploy(
                 project_slug=project_slug,
                 target=target,
                 dry_run=False,
+                commit_hash=prev['commit_hash'],
             )
 
             # Mark in history
             conn = self.get_connection()
             conn.execute("""
                 UPDATE deployment_history
-                SET triggered_by = 'rollback', commit_hash = ?
-                WHERE project_id = ? AND target_name = ?
-                ORDER BY started_at DESC LIMIT 1
-            """, (prev.get('commit_hash'), project['id'], target))
+                SET triggered_by = 'rollback'
+                WHERE id = (SELECT MAX(id) FROM deployment_history
+                            WHERE project_id = ? AND target_name = ?)
+            """, (project['id'], target))
             conn.commit()
 
             return {

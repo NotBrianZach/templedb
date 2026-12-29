@@ -738,6 +738,7 @@ WantedBy=timers.target
     def rollback(self, args) -> int:
         """Rollback to a previous deployment"""
         try:
+            from services.deployment_pipeline import DeploymentPipelineService
             from services.deployment_tracking_service import DeploymentTrackingService
 
             project_slug = args.slug
@@ -755,18 +756,17 @@ WantedBy=timers.target
                     return 1
             else:
                 # Get previous successful deployment
-                deployments = tracking_service.get_deployment_history(
-                    project_slug=project_slug, target=target, limit=2
-                )
-                successful = [d for d in deployments if d.get('status') == 'success']
-                if len(successful) < 2:
+                from db_utils import query_one
+                project = query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
+                target_deployment = project and DeploymentPipelineService().rollback_target(
+                    project['id'], target)
+                if not target_deployment:
                     print(f"No previous successful deployment found for {project_slug}")
                     return 1
-                target_deployment = successful[1]
 
             print(f"\nRollback {project_slug} to deployment #{target_deployment['id']}")
             print(f"  Target: {target}")
-            print(f"  Date:   {target_deployment.get('deployed_at')}")
+            print(f"  Date:   {target_deployment.get('deployed_at') or target_deployment.get('started_at')}")
             if reason:
                 print(f"  Reason: {reason}")
 
@@ -777,7 +777,6 @@ WantedBy=timers.target
                     return 0
 
             # Execute rollback via pipeline service
-            from services.deployment_pipeline import DeploymentPipelineService
             pipeline = DeploymentPipelineService()
             result = pipeline.rollback(
                 project_slug=project_slug,

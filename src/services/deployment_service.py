@@ -108,7 +108,10 @@ class DeploymentService(BaseService):
             if not dry_run:
                 deployment_id = self.tracking_service.start_deployment(
                     project_id=project['id'],
-                    target=target
+                    target=target,
+                    commit_hash=(commit_hash
+                                 or (branch_name and self._resolve_branch_head(project['id'], branch_name))
+                                 or self.tracking_service.default_branch_head(project['id'])),
                 )
             # Step 1: Determine deployment location (FHS-style or /tmp)
             if DEPLOYMENT_USE_FHS:
@@ -406,51 +409,105 @@ class DeploymentService(BaseService):
         """, (project_id, branch_name))
         return row['commit_hash'] if row else None
 
-    def _reconstruct_from_commit(self, project_id: int, commit_hash: str, work_dir: Path) -> int:
-        """Reconstruct project files at a specific VCS commit into work_dir."""
+    def files_at_commit(self, project_id: int, commit_hash: str) -> Dict[str, str]:
+        """Every file of a project as of a commit: path -> content hash.
+
+        A commit records only the files it changed. Reading just its own rows
+        gave nine files out of 1,102, written over whatever was in the working
+        directory, and that mixture was then deployed under the commit's name.
+        So walk back through the parents and take the newest row for each file.
+
+        Raises DeploymentError when the history cannot say what a file held,
+        rather than filling in today's content.
+        """
         import db_utils
 
-        # Find the commit
         commit = db_utils.query_one("""
             SELECT id FROM vcs_commits
-            WHERE project_id = ? AND commit_hash LIKE ?
-        """, (project_id, f"{commit_hash}%"))
+            WHERE project_id = ? AND (commit_hash = ? OR commit_hash LIKE ? ESCAPE '\\')
+            ORDER BY commit_hash = ? DESC, commit_hash
+        """, (project_id, commit_hash, f"{db_utils.like_escape(commit_hash)}%", commit_hash))
         if not commit:
             raise DeploymentError(f"Commit {commit_hash} not found")
 
-        # Get all file states at this commit
-        files = db_utils.query_all("""
-            SELECT vfs.file_path, cb.content_text, cb.content_blob
-            FROM vcs_file_states vfs
-            JOIN content_blobs cb ON vfs.content_hash = cb.hash_sha256
-            WHERE vfs.commit_id = ? AND vfs.change_type != 'delete'
-        """, (commit['id'],))
+        def newest(start: int) -> Dict[int, Dict[str, Any]]:
+            return {row['file_id']: row for row in db_utils.query_all("""
+                WITH RECURSIVE chain(id, parent, depth) AS (
+                    SELECT id, parent_commit_id, 0 FROM vcs_commits WHERE id = ?
+                    UNION
+                    SELECT c.id, c.parent_commit_id, depth + 1
+                    FROM chain JOIN vcs_commits c ON c.id = chain.parent
+                )
+                SELECT s.file_id, s.file_path, s.content_hash, s.change_type, MIN(depth)
+                FROM chain JOIN vcs_file_states s ON s.commit_id = chain.id
+                GROUP BY s.file_id
+            """, (start,))}
 
-        if not files:
-            # Fallback: try to get files from the commit's parent chain
-            # This handles cases where not all files have states recorded
-            self.logger.info(f"  No file states at commit, using current project files")
-            files = db_utils.query_all("""
-                SELECT pf.file_path, cb.content_text, cb.content_blob
-                FROM project_files pf
-                JOIN content_blobs cb ON pf.content_hash = cb.hash_sha256
-                WHERE pf.project_id = ?
-            """, (project_id,))
+        then = newest(commit['id'])
+        tree = {r['file_path']: r['content_hash'] for r in then.values()
+                if not (r['change_type'] or '').startswith('delete')}
 
-        file_count = 0
-        for f in files:
-            dest = work_dir / f['file_path']
+        # Files this commit's history does not mention.
+        first_change = {}
+        for row in db_utils.query_all("""
+                SELECT s.file_id, s.change_type FROM vcs_file_states s
+                JOIN vcs_commits c ON c.id = s.commit_id
+                WHERE c.project_id = ? ORDER BY s.commit_id DESC""", (project_id,)):
+            first_change[row['file_id']] = row['change_type']
+        unknown = [r['file_path'] for r in then.values()
+                   if r['file_path'] in tree and not r['content_hash']]
+        for row in db_utils.query_all("""
+                SELECT pf.id, pf.file_path, fc.content_hash FROM project_files pf
+                JOIN file_contents fc ON fc.file_id = pf.id AND fc.is_current = 1
+                WHERE pf.project_id = ?""", (project_id,)):
+            if row['id'] in then:
+                continue
+            if row['id'] not in first_change:
+                # Imported before the history began and never committed since.
+                tree[row['file_path']] = row['content_hash']
+            elif first_change[row['id']] != 'added':
+                unknown.append(row['file_path'])
+        if unknown:
+            raise DeploymentError(
+                f"History does not hold {len(unknown)} file(s) as of {commit_hash[:8]}: "
+                + ', '.join(sorted(unknown)[:5]))
+        return tree
+
+    def _reconstruct_from_commit(self, project_id: int, commit_hash: str, work_dir: Path) -> int:
+        """Make the project's files in work_dir what they were at a commit."""
+        import db_utils
+
+        tree = self.files_at_commit(project_id, commit_hash)
+        contents = {}
+        for path, content_hash in tree.items():
+            blob = db_utils.query_one(
+                "SELECT content_text, content_blob FROM content_blobs WHERE hash_sha256 = ?",
+                (content_hash,))
+            content = blob and (blob['content_text'] if blob['content_text'] is not None
+                                else blob['content_blob'])
+            if content is None:
+                raise DeploymentError(f"Content of {path} at {commit_hash[:8]} is not stored")
+            contents[path] = content
+
+        # Only paths the project has tracked. Dependencies and build caches stay.
+        for row in db_utils.query_all("""
+                SELECT file_path FROM project_files WHERE project_id = ?
+                UNION
+                SELECT s.file_path FROM vcs_file_states s
+                JOIN vcs_commits c ON c.id = s.commit_id WHERE c.project_id = ?
+        """, (project_id, project_id)):
+            stale = work_dir / row['file_path']
+            if row['file_path'] not in contents and stale.is_file():
+                stale.unlink()
+
+        for path, content in contents.items():
+            dest = work_dir / path
             dest.parent.mkdir(parents=True, exist_ok=True)
-
-            content = f.get('content_text') or f.get('content_blob')
-            if content is not None:
-                if isinstance(content, bytes):
-                    dest.write_bytes(content)
-                else:
-                    dest.write_text(content)
-                file_count += 1
-
-        return file_count
+            if isinstance(content, bytes):
+                dest.write_bytes(content)
+            else:
+                dest.write_bytes(content.encode('utf-8'))
+        return len(contents)
 
     def _execute_deployment(
         self,

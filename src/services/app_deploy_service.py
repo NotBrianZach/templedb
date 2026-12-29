@@ -611,6 +611,7 @@ class AppDeployService(BaseService):
             project_id=proj['id'],
             target=target,
             work_dir=Path(work_dir),
+            commit_hash=tracker.default_branch_head(proj['id']),
         )
 
         # Build environment

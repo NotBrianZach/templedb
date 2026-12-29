@@ -37,7 +37,21 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install pyyaml rich requests cryptography pytest
+          pip install pyyaml rich requests cryptography pytest \
+            fastapi httpx python-multipart
+          # Several tests run the CLI and git for real.
+          mkdir -p "$HOME/.local/bin"
+          # _launcher.py is what the Nix package runs.
+          printf '#!/bin/sh\nPYTHONPATH="%s" exec "%s" "%s" "$@"\n' "$GITHUB_WORKSPACE/src" \
+            "$(command -v python)" "$GITHUB_WORKSPACE/_launcher.py" > "$HOME/.local/bin/templedb"
+          chmod +x "$HOME/.local/bin/templedb"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          # The release flake.nix bundles. Writes to sync_* tables need it.
+          curl -sSfL -o crsqlite.zip https://github.com/vlcn-io/cr-sqlite/releases/download/v0.16.3/crsqlite-linux-x86_64.zip
+          echo "8f6fd31a2be2ba8c3101aad067a504a2e63c8e9b51cc4ace786009c02e7ecbae  crsqlite.zip" | sha256sum -c
+          mkdir -p lib && unzip -q crsqlite.zip crsqlite.so -d lib
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
 
       - name: Run smoke tests
         run: |
@@ -56,7 +70,7 @@ jobs:
             --ignore=tests/test_constraints.py \
             --ignore=tests/test_smoke.py \
             --ignore=tests/integration/ \
-            --tb=short -q || true
+            --tb=short -q
 
   emacs-tests:
     name: Emacs Agent ERT
@@ -175,8 +189,15 @@ jobs:
 
       - name: Test CLI help
         run: |
-          result/bin/templedb --help | grep -q "Getting Started"
-          result/bin/templedb graph --help | grep -q "search"
-          result/bin/templedb sync --help | grep -q "init"
-          result/bin/templedb edit --help | grep -q "workspace"
+          # The headings are COMMAND_GROUPS in src/cli/core.py. Each is
+          # checked by name so a failure says what is missing.
+          has() {
+            result/bin/templedb $1 --help > help.txt
+            grep -qF -- "$2" help.txt || { echo "templedb $1 --help has no '$2'"; exit 1; }
+          }
+          has "" "Projects & Code"
+          has "" "templedb <command> --help"
+          has graph search
+          has sync init
+          has edit workspace
           echo "CLI help: OK"

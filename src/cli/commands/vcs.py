@@ -404,8 +404,18 @@ class VCSCommands(Command):
             untracked_added = 0
             if file_patterns and not stage_all:
                 resolved_files = []
+                scanned = False
                 for pattern in file_patterns:
                     file_record = fuzzy_match_file(project['id'], pattern, show_matched=True)
+                    if not file_record and not scanned:
+                        # A file made since the last scan. add_untracked_file
+                        # below looks in the published tree, never in an edit
+                        # workspace, so without this a new file named beside
+                        # changed ones was dropped and the rest staged: on
+                        # 2026-12-29 that put half of a merged PR in the DB.
+                        scanned = True
+                        self._refresh_working_state(project)
+                        file_record = fuzzy_match_file(project['id'], pattern, show_matched=True)
                     if file_record:
                         resolved_files.append(file_record['file_path'])
                     else:

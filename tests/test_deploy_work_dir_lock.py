@@ -180,6 +180,9 @@ class _FakeTracker:
 
     started = []
 
+    def default_branch_head(self, project_id):
+        return "ABCD1234"
+
     def start_deployment(self, **kw):
         type(self).started.append(kw)
         return 9999

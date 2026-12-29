@@ -142,6 +142,15 @@ def gui(tmp_path, monkeypatch):
     db_utils.close_connection()
 
 
+def _text(page):
+    """The page's HTML, whether gui_helpers is the stub or the real one.
+
+    Which it is depends on what the run imported first.
+    """
+    body = getattr(page, 'body', page)
+    return body.decode() if isinstance(body, bytes) else body
+
+
 def _checkpoint(db):
     """TRUNCATE from a connection of its own, finalized and closed."""
     conn = sqlite3.connect(str(db))
@@ -184,7 +193,7 @@ def test_dashboard_still_renders_its_numbers(gui):
     swap is safe — this holds that it stayed safe."""
     mod, _, _ = gui
 
-    body = mod.nix_store_dashboard()
+    body = _text(mod.nix_store_dashboard())
 
     assert "4,242" in body, "stats.get('total_paths') stopped resolving"
     assert "zMothership2" in body, "generation rows stopped rendering"
@@ -200,7 +209,7 @@ def test_an_empty_database_does_not_break_the_dashboard(gui):
               'nix_store_paths', 'nix_cache_entries'):
         db_utils.execute(f"DELETE FROM {t}")
 
-    body = mod.nix_store_dashboard()
+    body = _text(mod.nix_store_dashboard())
     assert "Nix Store Integration" in body
 
 

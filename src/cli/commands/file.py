@@ -233,6 +233,28 @@ def _apply_session_override(value) -> None:
     os.environ.pop('TEMPLEDB_SESSION', None)
 
 
+def _is_canonical_checkout(checkout) -> bool:
+    """Whether `checkout` is registered as a project's canonical tree.
+
+    Reads `checkouts.kind`, as checkout_files_are_mode_locked does, so the
+    writer and the check agree on which trees are locked. Edit workspaces
+    are writable by design. A failed lookup returns False: an unlocked file
+    is reported by doctor, whereas a wrongly locked one breaks an editor.
+    """
+    import os
+    try:
+        from db_utils import query_all
+        real = os.path.realpath(str(checkout))
+        return any(
+            os.path.realpath(row['checkout_path']) == real
+            for row in query_all(
+                "SELECT checkout_path FROM checkouts WHERE kind = 'canonical'")
+            if row['checkout_path'])
+    except Exception as e:
+        logger.debug(f"Canonical checkout lookup failed: {e}")
+        return False
+
+
 class FileCommands(Command):
     """File command handlers — all reads/writes go through the DB, not the filesystem."""
 
@@ -1629,6 +1651,18 @@ class FileCommands(Command):
                             # re-lock: a mode we cannot restore is not
                             # worth failing the mirror over, and the
                             # content is already in place.
+                            pass
+                    elif _is_canonical_checkout(checkout):
+                        # A new path has no prior mode to carry, so the
+                        # umask default would leave it writable in an
+                        # otherwise locked tree until the next
+                        # materialise. Observed on templedb-rust
+                        # crates/templedb-cli/tests/search_parity.rs
+                        # 2026-12-27.
+                        try:
+                            os.chmod(target, os.stat(target).st_mode
+                                     & 0o7777 & ~0o222)
+                        except OSError:
                             pass
                 except BaseException:
                     # BaseException, not Exception: a KeyboardInterrupt

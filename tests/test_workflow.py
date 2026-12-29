@@ -11,6 +11,8 @@ Tests the complete workflow:
 4. Verify round-trip integrity
 """
 
+import os
+
 import pytest
 from pathlib import Path
 
@@ -195,3 +197,46 @@ def test_commit_message_required():
     # We test this by checking if the CLI properly requires the -m flag
     # (This is more of a CLI test, but included for completeness)
     pass  # Skip for now - CLI validation happens before reaching Python code
+
+
+@pytest.mark.workflow
+@pytest.mark.integration
+def test_add_stages_a_file_made_since_the_last_scan(temp_workspace: Path, seeded_project: str):
+    """`vcs add` names a new file beside a changed one, and both are staged.
+
+    The new one used to be skipped with a warning while the rest went in, so a
+    commit held half of what was named.
+    """
+    import subprocess
+    import sys
+
+    checkout_project(seeded_project, temp_workspace, force=True)
+    modify_file(temp_workspace / "README.md", append="\nchanged\n")
+    create_file(temp_workspace / "made-since.py", "x = 1\n")
+
+    # Its own process, like the command: other tests leave modules bound to their databases.
+    result = subprocess.run([sys.executable, "-c", """
+import sys
+from types import SimpleNamespace
+import cli.commands.vcs as vcs
+from importer import WorkingStateDetector
+slug, workspace = sys.argv[1:]
+looked = []
+def scan(project):
+    looked.append(slug)
+    WorkingStateDetector(slug, workspace).detect_changes()
+vcs._has_write_tree = lambda project: True
+commands = vcs.VCSCommands()
+commands._refresh_working_state = scan
+code = commands.add(SimpleNamespace(project=slug, files=["README.md", "made-since.py"], all=False, session=None))
+assert looked == [slug], "one scan is enough for any number of new files"
+sys.exit(code)
+""", seeded_project, str(temp_workspace)], capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent.parent / "src")})
+    assert result.returncode == 0, result.stdout + result.stderr
+    staged = {r['file_path'] for r in query_all("""
+        SELECT pf.file_path FROM vcs_working_state ws
+        JOIN project_files pf ON pf.id = ws.file_id
+        JOIN projects p ON p.id = pf.project_id
+        WHERE p.slug = ? AND ws.staged_by_session_id IS NOT NULL""", (seeded_project,))}
+    assert staged == {"README.md", "made-since.py"}
