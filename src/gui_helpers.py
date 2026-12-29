@@ -156,6 +156,7 @@ def _base(title: str, body: str, active: str = "") -> HTMLResponse:
             ("env",      "/env",       "Env",        ", v"),
             ("nix",      "/nix",       "Nix",        ", N"),
             ("deploy",   "/deploy",    "Deploy",     ", D"),
+            ("transfer_lab", "/transfer-lab", "Transfer Lab", ""),
             ("audit",    "/audit",     "Audit",      ", L"),
             ("domains",  "/domains",   "Domains",    ", O"),
             ("docs",     "/docs",      "Docs",       ", k"),
