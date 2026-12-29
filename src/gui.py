@@ -43,6 +43,11 @@ except Exception as e:
 
 # ── Page routers ──
 try:
+    from gui_pages.transfer_lab import router as transfer_lab_router
+    app.include_router(transfer_lab_router)
+except Exception as e:
+    logger.warning(f"Failed to load Transfer Lab: {e}")
+try:
     from gui_pages.actions import router as actions_router
     app.include_router(actions_router)
 except Exception as e:
