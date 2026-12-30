@@ -370,7 +370,12 @@ class TestProfileMatchesSystemClosure:
         from pathlib import Path
         completed = type("C", (), {"returncode": returncode,
                                    "stdout": "\n".join(closure_lines)})()
+        real_exists = Path.exists
+        # The check abstains off NixOS, so stand in for the system link.
         with patch.object(Path, "home", staticmethod(lambda: home)), \
+             patch.object(Path, "exists", lambda p, **kw:
+                          str(p) == "/run/current-system"
+                          or real_exists(p, **kw)), \
              patch.object(type(cmd), "_this_db_manages_templedb",
                             staticmethod(lambda: True)), \
              patch("subprocess.run", return_value=completed):

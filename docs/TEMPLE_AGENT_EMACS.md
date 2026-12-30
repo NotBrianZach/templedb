@@ -84,11 +84,13 @@ a distinct owner and lifecycle.
 | Section | Written by |
 |---|---|
 | `Findings` | `templedb_agent_note_finding` / `_finding_remove` |
+| `Decisions` | `templedb_agent_decision_record` / `_decision_supersede` |
+| `Evidence` | `templedb_agent_evidence_add` / `_evidence_retract` |
 | `Todo` | `templedb_agent_todo_add` / `_todo_done` |
 | `Open Questions` | `templedb_agent_question_add` / `_question_answered` |
 | `dynamic:*` | `templedb_agent_section_write` — arbitrary named sections |
 
-All three built-in sections are **state, not a log**: each add verb has a
+All five built-in sections are **state, not a log**: each add verb has a
 closing verb, and an agent is expected to use it. `_finding_remove` was
 missing until 2026-12-09, and the shape of the gap is worth remembering,
 because it reads as a behaviour problem and is not one. Measured across

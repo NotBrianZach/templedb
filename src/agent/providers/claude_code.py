@@ -106,6 +106,8 @@ _SESSION_TOOLS = [f"mcp__templedb__templedb_{name}" for name in (
     "ask_user", "message_user", "query", "agent_context",
     "agent_note_finding", "agent_finding_remove", "agent_todo_add",
     "agent_todo_done", "agent_question_add", "agent_question_answered",
+    "agent_decision_record", "agent_decision_supersede",
+    "agent_evidence_add", "agent_evidence_retract",
     "agent_section_write", "agent_search_sections",
     "agent_suggest_next_prompts")]
 

@@ -37,6 +37,10 @@ AGENT_SECTION_TODO_REMOVE       = "agent.section.todo.remove"     # {id}
 AGENT_SECTION_QUESTION_ADD      = "agent.section.question.add"    # {id, text}
 AGENT_SECTION_QUESTION_ANSWERED = "agent.section.question.answered" # {id, answer}
 AGENT_SECTION_QUESTION_REMOVE   = "agent.section.question.remove" # {id}
+AGENT_SECTION_DECISION_ADD      = "agent.section.decision.add"    # {id, text, rationale, alternatives?}
+AGENT_SECTION_DECISION_SUPERSEDE = "agent.section.decision.supersede" # {id, reason, replacement?}
+AGENT_SECTION_EVIDENCE_ADD      = "agent.section.evidence.add"    # {id, text, supports?, refs?, strength?}
+AGENT_SECTION_EVIDENCE_RETRACT  = "agent.section.evidence.retract" # {id, reason}
 AGENT_SECTION_DYNAMIC_WRITE     = "agent.section.dynamic.write"   # {section, id, text, mode?}
 AGENT_SECTION_DYNAMIC_REMOVE    = "agent.section.dynamic.remove"  # {section, id?}
 
@@ -50,6 +54,8 @@ ALL_TYPES = {
     AGENT_SECTION_TODO_ADD, AGENT_SECTION_TODO_DONE, AGENT_SECTION_TODO_REMOVE,
     AGENT_SECTION_QUESTION_ADD, AGENT_SECTION_QUESTION_ANSWERED,
     AGENT_SECTION_QUESTION_REMOVE,
+    AGENT_SECTION_DECISION_ADD, AGENT_SECTION_DECISION_SUPERSEDE,
+    AGENT_SECTION_EVIDENCE_ADD, AGENT_SECTION_EVIDENCE_RETRACT,
     AGENT_SECTION_DYNAMIC_WRITE, AGENT_SECTION_DYNAMIC_REMOVE,
 }
 

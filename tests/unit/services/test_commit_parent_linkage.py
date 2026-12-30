@@ -31,6 +31,8 @@ import db_utils
 from repositories.vcs_repository import VCSRepository
 
 
+SCHEMA = Path(__file__).parents[3] / 'migrations' / 'schema.sql'
+
 # Real DDL, so the head-advance trigger and the join-table PK are exercised.
 NEEDED = ('projects', 'vcs_sessions', 'vcs_branches', 'vcs_commits',
           'vcs_commit_parents')
@@ -38,27 +40,22 @@ NEEDED = ('projects', 'vcs_sessions', 'vcs_branches', 'vcs_commits',
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
-    live = sqlite3.connect(
-        'file:/home/zach/.local/share/templedb/templedb.sqlite?mode=ro', uri=True)
-    ddl = []
-    for name in NEEDED:
-        row = live.execute(
-            "SELECT sql FROM sqlite_master WHERE name=? AND type='table'", (name,)).fetchone()
-        if row is None:
-            pytest.skip(f"live DB lacks {name}")
-        ddl.append(row[0])
-    trig = live.execute(
+    shipped = sqlite3.connect(':memory:')
+    shipped.executescript(SCHEMA.read_text())
+    ddl = [shipped.execute(
+        "SELECT sql FROM sqlite_master WHERE name=? AND type='table'",
+        (name,)).fetchone()[0] for name in NEEDED]
+    trig = shipped.execute(
         "SELECT sql FROM sqlite_master WHERE type='trigger' "
         "AND name='update_branch_head_on_commit'").fetchone()
-    live.close()
+    shipped.close()
 
     monkeypatch.setattr(db_utils, 'DB_PATH', str(tmp_path / 'p.sqlite'))
     db_utils.close_connection()
     monkeypatch.setattr(db_utils._thread_local, 'tx_depth', 0, raising=False)
     for stmt in ddl:
         db_utils.execute(stmt)
-    if trig:
-        db_utils.execute(trig[0])
+    db_utils.execute(trig[0])
     db_utils.execute("INSERT INTO projects (id, slug, name) VALUES (1, 'p', 'p')")
     db_utils.execute(
         "INSERT INTO vcs_branches (id, project_id, branch_name, is_default) "
