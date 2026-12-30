@@ -272,7 +272,7 @@ class CathedralExporter:
         return stats
 
     def _export_deploy_metadata(self, project_id: int, project_data: Dict) -> Optional[Dict]:
-        """Export deployment config, targets, triggers, notifications, and blue-green state."""
+        """Export deployment config, targets, triggers and notifications."""
         import json as json_mod
 
         cursor = self.conn.cursor()

@@ -46,6 +46,7 @@ RENAME_TABLE = re.compile(
 EXPECTED_ABSENT = {
     # Add entries as `'name': 'why'` when a migration creates a temporary
     # or since-retired table. An empty dict means "no exceptions yet".
+    'blue_green_state': 'dropped by 173 together with `deploy bg`',
 }
 
 

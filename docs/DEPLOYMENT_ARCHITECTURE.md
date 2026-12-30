@@ -572,10 +572,8 @@ templedb deploy migration generate woofs_projects \
   --from-schema schema.sql \
   --output migrations/001_initial.sql
 
-# Apply migrations to target database
-templedb deploy migration apply woofs_projects \
-  --target production \
-  --connection $DATABASE_URL
+# Apply it yourself: TempleDB records migrations, it does not run them
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_initial.sql
 ```
 
 **Step 2: Backend Deployment**
@@ -1449,10 +1447,7 @@ Tasks:
 **Goal**: Production-grade deployment features
 
 Tasks:
-1. ✅ **Blue-Green Deployment**
-   - Deploy new version alongside old
-   - Switch traffic atomically
-   - Rollback capability
+1. **Staging, promote and rollback**: see [RELEASE_SPEC.md](RELEASE_SPEC.md)
 
 2. ✅ **Canary Deployment**
    - Gradual rollout (1% → 10% → 100%)
@@ -1467,7 +1462,6 @@ Tasks:
    - Integration with monitoring (Prometheus, DataDog)
 
 **Deliverables**:
-- [ ] `templedb deploy run <project> --strategy blue-green`
 - [ ] `templedb deploy rollback <project>`
 - [ ] Health check framework
 

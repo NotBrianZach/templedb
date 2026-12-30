@@ -13,7 +13,7 @@ import fnmatch
 import subprocess
 import logging
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -265,6 +265,45 @@ class DeploymentPipelineService:
             ORDER BY id DESC LIMIT 1
         """, (project_id, target, project_id, target))
 
+    def check_rollback(self, project_slug: str, target: str,
+                       to_deployment_id: Optional[int] = None) -> Tuple[Optional[Dict], Optional[str]]:
+        """(deployment to go back to, None), or (None, why it cannot be done).
+
+        Changes nothing, so a caller can ask before asking a person to confirm.
+        """
+        from services.app_deploy_service import AppDeployService
+        from services.context import ServiceContext
+
+        project = self.query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
+        if not project:
+            return None, f'Project not found: {project_slug}'
+        if AppDeployService().get_config(project_slug):
+            return None, (
+                f"{project_slug} is deployed by 'templedb deploy project', which ships its published "
+                "checkout and cannot ship an older commit. Use the platform's own rollback, or commit "
+                "the reversal, publish and deploy.")
+
+        if to_deployment_id:
+            prev = self.query_one("""
+                SELECT * FROM deployment_history
+                WHERE id = ? AND project_id = ? AND target_name = ? AND status = 'success'
+            """, (to_deployment_id, project['id'], target))
+            if not prev:
+                return None, (f'Deployment #{to_deployment_id} is not a successful deployment of '
+                              f'{project_slug} to {target}')
+        else:
+            prev = self.rollback_target(project['id'], target)
+            if not prev:
+                return None, 'No previous successful deployment found to roll back to'
+        if not prev.get('commit_hash'):
+            return None, (f"Deployment #{prev['id']} did not record which commit it shipped. "
+                          "Name one with 'templedb deploy run --commit'.")
+        try:
+            ServiceContext().get_deployment_service().files_at_commit(project['id'], prev['commit_hash'])
+        except Exception as e:
+            return None, f"Deployment #{prev['id']} cannot be rebuilt: {e}"
+        return prev, None
+
     def rollback(self, project_slug: str, target: str,
                  to_deployment_id: Optional[int] = None,
                  reason: Optional[str] = None) -> Dict:
@@ -274,38 +313,13 @@ class DeploymentPipelineService:
         hash on the new history row. Everything that would stop the old code
         from being deployed is checked before anything is changed.
         """
-        from services.app_deploy_service import AppDeployService
         from services.context import ServiceContext
 
-        def refuse(message):
-            return {'success': False, 'message': message}
-
+        prev, refusal = self.check_rollback(project_slug, target, to_deployment_id)
+        if refusal:
+            return {'success': False, 'message': refusal}
         project = self.query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
-        if not project:
-            return refuse(f'Project not found: {project_slug}')
-
-        if to_deployment_id:
-            prev = self.query_one("""
-                SELECT * FROM deployment_history
-                WHERE id = ? AND project_id = ? AND target_name = ? AND status = 'success'
-            """, (to_deployment_id, project['id'], target))
-        else:
-            prev = self.rollback_target(project['id'], target)
-        if not prev:
-            return refuse('No previous successful deployment found to roll back to')
-        if AppDeployService().get_config(project_slug):
-            return refuse(
-                f"{project_slug} is deployed by 'templedb deploy project', which ships its published "
-                "checkout and cannot ship an older commit. Use the platform's own rollback, or commit "
-                "the reversal, publish and deploy.")
-        if not prev.get('commit_hash'):
-            return refuse(f"Deployment #{prev['id']} did not record which commit it shipped. "
-                          "Name one with 'templedb deploy run --commit'.")
         deploy_service = ServiceContext().get_deployment_service()
-        try:
-            deploy_service.files_at_commit(project['id'], prev['commit_hash'])
-        except Exception as e:
-            return refuse(f"Deployment #{prev['id']} cannot be rebuilt: {e}")
 
         logger.info(f"Rolling back {project_slug}@{target} to deployment #{prev['id']}")
 

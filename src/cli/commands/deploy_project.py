@@ -77,6 +77,10 @@ def _deploy(args) -> int:
         print(f"No deploy config for '{slug}'.", file=sys.stderr)
         print(f"Run: templedb deploy project {slug} --init", file=sys.stderr)
         return 1
+    refusal = config.refuse_target(target)
+    if refusal:
+        print(f"Refusing to deploy {slug}: {refusal}", file=sys.stderr)
+        return 1
 
     print(f"{'[DRY RUN] ' if dry_run else ''}Deploying {slug} → {target} ({config.platform})")
     # The resolved path, not config.working_dir: a config that reads "." was

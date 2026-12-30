@@ -56,8 +56,8 @@ templedb deploy systemd woofs_projects --target vps
 # Frontend only (Vercel)
 templedb deploy vercel woofs_projects --frontend-only --sync-secrets
 
-# Database migrations
-templedb deploy migration apply woofs_projects --target production
+# Database migrations: what is pending (apply them yourself)
+templedb deploy migration status woofs_projects --target production
 ```
 
 **Architecture**:
@@ -406,7 +406,6 @@ templedb deploy windows-msix bza --sign --upload
 
 # Web Services
 templedb deploy run woofs_projects --target production-vps
-templedb deploy migration apply woofs_projects --target production
 
 # Games (Unity)
 templedb steam init mygame --app-id 123456 --engine unity
@@ -482,7 +481,7 @@ cat .templedb/steam_config.json
 ### For Web Service Developers (woofs_projects)
 1. Read: [DEPLOYMENT_ARCHITECTURE_V2.md § Web Services](#)
 2. Try: Deploy backend with systemd + Nix
-3. Advanced: Blue-green deployments
+3. Advanced: staging, promote and rollback ([RELEASE_SPEC.md](RELEASE_SPEC.md))
 
 ### For Game Developers
 1. Read: [GAME_ENGINE_DEPLOYMENT.md](#)

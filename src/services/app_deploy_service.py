@@ -217,6 +217,21 @@ class AppDeployConfig:
     worker_secrets: List[str] = field(default_factory=list)  # DEPRECATED (kept for backwards compat): secrets are now derived from code by default. See worker_secrets_extra.
     worker_secrets_extra: List[str] = field(default_factory=list)  # secrets not detectable via code scan (build scripts, dynamic lookups). Merged into the derived set.
     worker_name: Optional[str] = None  # e.g. "aireadalong" for wrangler --name
+    targets: Optional[Dict[str, dict]] = None  # targets these commands deploy to; None means production only
+
+    def refuse_target(self, target: str) -> Optional[str]:
+        """Why this config cannot deploy to `target`, or None if it can.
+
+        deploy_cmd and worker_name are one set per project, so an undeclared
+        target used to go wherever they point: `deploy project bza --target
+        staging` released to production.
+        """
+        known = ['production'] if self.targets is None else sorted(self.targets)
+        if target in known:
+            return None
+        return (f"'{target}' is not a configured target (configured: {', '.join(known) or 'none'}). "
+                f"Nothing was run. Declare it under \"targets\" in the app deploy config, once the "
+                f"deploy command really goes there.")
 
     @classmethod
     def from_dict(cls, d: dict) -> 'AppDeployConfig':
@@ -232,6 +247,7 @@ class AppDeployConfig:
             worker_secrets=d.get('worker_secrets', []),
             worker_secrets_extra=d.get('worker_secrets_extra', []),
             worker_name=d.get('worker_name'),
+            targets=d.get('targets'),
         )
 
     def to_dict(self) -> dict:
@@ -247,6 +263,7 @@ class AppDeployConfig:
             'worker_secrets': self.worker_secrets,
             'worker_secrets_extra': self.worker_secrets_extra,
             'worker_name': self.worker_name,
+            **({} if self.targets is None else {'targets': self.targets}),
         }
 
 
@@ -530,6 +547,10 @@ class AppDeployService(BaseService):
                 error=f"No app_deploy config found for '{project_slug}'. "
                       f"Set it with: templedb deploy project {project_slug} --init"
             )
+        refusal = config.refuse_target(target)
+        if refusal:
+            return AppDeployResult(success=False, duration_seconds=time.time() - start,
+                                   error=refusal)
 
         work_dir = _resolve_work_dir(project_slug, config.working_dir)
         if not os.path.isdir(work_dir):

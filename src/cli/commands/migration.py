@@ -134,8 +134,8 @@ class MigrationCommands(Command):
             print()
 
         if pending:
-            print(f"💡 To apply pending migrations:")
-            print(f"   ./templedb deploy migration apply {project_slug} --target {target_name}")
+            print("TempleDB does not apply these. Run them against the target, then record each one:")
+            print("   templedb deploy migration mark-applied --help")
 
         return 0
 

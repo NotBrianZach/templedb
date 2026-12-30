@@ -150,7 +150,7 @@ def test_missing_absolute_working_dir_is_refused(tmp_path):
     svc = AppDeployService()
     svc.get_config = lambda slug: AppDeployConfig(
         platform='custom', working_dir=str(missing),
-        build_cmd='true', deploy_cmd='true',
+        build_cmd='true', deploy_cmd='true', targets={'staging': {}},
     )
 
     result = svc.deploy(SLUG, target='staging')
@@ -177,7 +177,7 @@ def test_derived_working_dir_is_created(tmp_path, monkeypatch):
     svc = AppDeployService()
     svc.get_config = lambda s: AppDeployConfig(
         platform='custom', working_dir='.',
-        build_cmd='true', deploy_cmd='true',
+        build_cmd='true', deploy_cmd='true', targets={'staging': {}},
     )
     # Everything past the directory check is out of scope here.
     monkeypatch.setattr(svc, '_deploy_locked',
@@ -201,7 +201,7 @@ def test_deploy_locked_builds_in_the_tree_deploy_locked_on(tmp_path, monkeypatch
     svc = AppDeployService()
     svc.get_config = lambda s: AppDeployConfig(
         platform='custom', working_dir='.',
-        build_cmd='true', deploy_cmd='true',
+        build_cmd='true', deploy_cmd='true', targets={'staging': {}},
     )
 
     locked = []

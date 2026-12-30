@@ -739,30 +739,17 @@ WantedBy=timers.target
         """Rollback to a previous deployment"""
         try:
             from services.deployment_pipeline import DeploymentPipelineService
-            from services.deployment_tracking_service import DeploymentTrackingService
 
             project_slug = args.slug
             target = args.target if hasattr(args, 'target') and args.target else 'production'
             to_id = args.to_id if hasattr(args, 'to_id') and args.to_id else None
             reason = args.reason if hasattr(args, 'reason') and args.reason else None
 
-            tracking_service = DeploymentTrackingService()
-
-            # Get deployment to roll back to
-            if to_id:
-                target_deployment = tracking_service.get_deployment(to_id)
-                if not target_deployment:
-                    print(f"Deployment #{to_id} not found")
-                    return 1
-            else:
-                # Get previous successful deployment
-                from db_utils import query_one
-                project = query_one("SELECT id FROM projects WHERE slug = ?", (project_slug,))
-                target_deployment = project and DeploymentPipelineService().rollback_target(
-                    project['id'], target)
-                if not target_deployment:
-                    print(f"No previous successful deployment found for {project_slug}")
-                    return 1
+            pipeline = DeploymentPipelineService()
+            target_deployment, refusal = pipeline.check_rollback(project_slug, target, to_id)
+            if refusal:
+                print(f"Cannot roll back: {refusal}")
+                return 1
 
             print(f"\nRollback {project_slug} to deployment #{target_deployment['id']}")
             print(f"  Target: {target}")
@@ -776,8 +763,6 @@ WantedBy=timers.target
                     print("Cancelled")
                     return 0
 
-            # Execute rollback via pipeline service
-            pipeline = DeploymentPipelineService()
             result = pipeline.rollback(
                 project_slug=project_slug,
                 target=target,

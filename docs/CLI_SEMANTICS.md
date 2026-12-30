@@ -85,7 +85,6 @@ which applies to your project:
 | migrations | 5 | **database** migrations — see below |
 | triggers / notify | 8 | automation and alerting around deploys |
 | packaging | 3 | emit Homebrew / Snap / Steam artifacts |
-| blue-green | 3 | two-slot traffic swap |
 
 **The strategic problem: four unrelated commands all mean "deploy it."**
 `deploy run` (this machine, FHS), `deploye nix run` (closure to a target),
@@ -204,7 +203,6 @@ written as prose (which is why its ten commands were the only ones
 | `deploy project-config` / `project-history` | app-platform config and log | `R·db`/`W·db` | merge → `deploy config` / `deploy history` with a scope flag |
 | `deploy appstore homebrew` / `snap` | emit packaging manifests | `W·fs` | keep |
 | `deploy steam` | build and upload to Steam via SteamPipe | `D·net` | **retire?** — one project's concern in a general tool |
-| `deploy bg status` / `swap` / `rollback` | blue-green slot control | `R·db`/`D·net` | keep — no evidence of use found |
 
 ---
 

@@ -31,6 +31,7 @@
 
 ### Deployment
 - [Deployment Guide](DEPLOYMENT.md) - Deployment modes
+- [Releases spec](RELEASE_SPEC.md) - Staging, promote and rollback for apps (draft)
 - [Fleet Deployment](NIXOPS4_INTEGRATION.md) - NixOS fleet deployments
 - [FHS Deployments](FHS_DEPLOYMENTS.md) - Filesystem Hierarchy Standard
 

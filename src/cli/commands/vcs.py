@@ -1236,7 +1236,12 @@ class VCSCommands(Command):
                 commit_hash=commit_hash,
             )
         except Exception as e:
-            logger.debug(f"Auto-deploy check skipped: {e}")
+            # The commit stands. This was logged at debug level, which hid that
+            # match_triggers raises KeyError('branch_pattern') for every
+            # project that has a trigger, so none has ever fired. Repairing
+            # that starts deploys on commit: see docs/RELEASE_SPEC.md first.
+            logger.error(f"Deploy triggers did not run for {project['slug']}@"
+                         f"{branch['branch_name']}: {type(e).__name__}: {e}")
 
         from cli.json_output import emit
         result = {

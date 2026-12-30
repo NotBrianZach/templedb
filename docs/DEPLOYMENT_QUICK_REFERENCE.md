@@ -140,12 +140,9 @@ templedb deploy push myproject --target production --strategy nix-closure
 
 ## 🗃️ Database Deployment
 
-### Apply Migrations
+### Migration Status
 
 ```bash
-# Auto-apply pending migrations
-templedb deploy migration apply myproject --target production
-
 # Check migration status
 templedb deploy migration status myproject --target production
 ```
@@ -163,19 +160,6 @@ templedb deploy migration migrate-data myproject --from sqlite:///dev.db --to $D
 ---
 
 ## 🔄 Advanced Deployments
-
-### Blue-Green Deployment
-
-```bash
-# Deploy new version alongside old
-templedb deploy run myproject --target production --strategy blue-green
-
-# Switch traffic (after testing)
-templedb deploy switch myproject --target production --to green
-
-# Rollback if needed
-templedb deploy switch myproject --target production --to blue
-```
 
 ### Rollback
 

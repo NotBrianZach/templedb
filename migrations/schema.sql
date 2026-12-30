@@ -350,27 +350,6 @@ CREATE TABLE IF NOT EXISTS blob_deletions (
     deleted_at       TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS blue_green_state (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    target TEXT NOT NULL,                    -- deployment target name
-    active_slot TEXT NOT NULL DEFAULT 'blue', -- 'blue' or 'green'
-
-    -- Per-slot version tracking
-    blue_version TEXT,                       -- content hash or commit of blue deploy
-    blue_deployed_at TIMESTAMP,
-    green_version TEXT,
-    green_deployed_at TIMESTAMP,
-
-    -- Swap history
-    last_swap_at TIMESTAMP,
-    swap_count INTEGER DEFAULT 0,
-
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-    UNIQUE(project_id, target)
-);
-
 CREATE TABLE IF NOT EXISTS checkout_snapshots (
     id INTEGER PRIMARY KEY,
     checkout_id INTEGER NOT NULL REFERENCES checkouts(id) ON DELETE CASCADE,
@@ -4088,9 +4067,6 @@ CREATE INDEX IF NOT EXISTS idx_blob_deletions_run
 
 CREATE INDEX IF NOT EXISTS idx_blob_deletions_time
     ON blob_deletions(deleted_at);
-
-CREATE INDEX IF NOT EXISTS idx_blue_green_state_lookup
-    ON blue_green_state(project_id, target);
 
 CREATE INDEX IF NOT EXISTS idx_cache_stats_hits ON deployment_cache_stats(cache_hit);
 
