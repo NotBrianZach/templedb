@@ -248,8 +248,8 @@ Each phase is useful alone.
 
 Trigger matching itself is still broken, on purpose. Repairing it would start
 `woofs_projects@main -> staging` and `release/* -> production` on every matching
-commit, through `deploy run`, which also applies database migrations. That needs
-its owner's yes first.
+commit, through `deploy run`, which also applies database migrations. Both were
+switched off on 2026-12-29, so nothing depends on it until Phase 3.
 
 *Done when* `--target staging` on today's bza config exits non-zero, runs no
 command, and writes no history row.
@@ -259,7 +259,8 @@ command, and writes no history row.
 
 *Done when* bza is staged, promoted and rolled back with these commands, the
 version id on production equals the one that was on staging, and
-`scripts/staging.mjs` is deleted.
+`scripts/staging.mjs` is deleted. Met on 2026-12-29 (deployments 628 to 631).
+A direct deploy to a live target has only been run against the fake platform.
 
 **Phase 2: Pages and `custom`.** Rebuild promotes.
 
@@ -293,7 +294,8 @@ Made 2026-12-29.
 3. **Blue-green is removed.** Workers versions give the same instant switch
    without a second Worker and a second set of secrets.
 
-Open: should the two `woofs_projects` triggers start working? See Phase 0.
+4. **The two `woofs_projects` triggers are off** until woofs has its own production
+   site (Phase 2).
 
 ## Not known yet
 

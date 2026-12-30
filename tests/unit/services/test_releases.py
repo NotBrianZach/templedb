@@ -215,6 +215,12 @@ def test_a_direct_deploy_says_what_it_skipped_and_can_be_undone(world, capsys):
     assert world.service.rollback_plan('rel', 'production')['release']['commit_hash'] == 'C1'
 
 
+def test_the_deploy_banner_names_the_tree_that_is_built(world, capsys):
+    from cli.commands.deploy_project import _deploy
+    assert _deploy(SimpleNamespace(slug='rel', target='staging', dry_run=True)) == 0
+    assert f"Working dir: {world.dir / 'rel/staging/web'}" in capsys.readouterr().out
+
+
 def test_a_dry_run_uploads_nothing_and_is_not_recorded_as_a_success(world):
     assert AppDeployService().deploy('rel', target='staging', dry_run=True).success
     assert world.platform.calls == [] and world.rows()[0]['s'] == 'dry_run'
@@ -247,6 +253,9 @@ def test_the_rollback_command_asks_with_both_ends_named(world, capsys):
         assert DeployOpsMixin().rollback(args) == 0
     out = capsys.readouterr().out
     assert '(C2)' in out and '(C1)' in out and world.platform.live == 'v1'
+    with patch('builtins.input', side_effect=EOFError):
+        assert DeployOpsMixin().rollback(args) == 1
+    assert '--yes' in capsys.readouterr().out and world.platform.live == 'v1'
     args.yes = True
     assert DeployOpsMixin().rollback(args) == 0 and world.platform.live == 'v0'
 

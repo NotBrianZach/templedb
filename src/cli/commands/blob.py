@@ -409,6 +409,8 @@ class BlobCommands(Command):
         ('deployment_history',        'commit_hash'),      # 38, 0
         ('nix_generations',           'commit_hash'),      # 227, 0
         ('report_implementations',    'commit_hash'),      # 87, 0
+        ('releases',                  'commit_hash'),
+        ('releases',                  'config_hash'),      # fingerprint of the build's settings
         ('commit_hash_migration_126', 'old_hash'),         # 262, 0
         ('commit_hash_migration_126', 'new_hash'),         # 262, 0
         ('commit_hash_migration_137', 'old_hash'),         # 81, 0

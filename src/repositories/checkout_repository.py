@@ -1043,6 +1043,7 @@ class CheckoutRepository(BaseRepository):
         discards an edit.
         """
         import hashlib
+        import os
         import subprocess
         from pathlib import Path
 
@@ -1066,8 +1067,31 @@ class CheckoutRepository(BaseRepository):
             return out.stdout if binary else out.stdout.decode(
                 'utf-8', 'replace').strip()
 
+        # One log for the whole pass. A path no commit ever deleted is
+        # work whether or not HEAD has it, and nearly every candidate is
+        # one, so the questions below are asked only of the rest. Asked
+        # of all of them, a tree of 4,285 untracked files took 67 seconds.
+        #
+        # --no-renames because a rename reads as a deletion to the
+        # single-path log below, and this list may not leave one out.
+        try:
+            log = subprocess.run(
+                ['git', 'log', '--diff-filter=D', '--no-renames',
+                 '--name-only', '-z', '--format='],
+                cwd=str(repo), timeout=60,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.debug("git deletion log failed in %s: %s", repo, e)
+            return candidates, []
+        if log.returncode != 0:
+            return candidates, []
+        ever_deleted = {os.fsdecode(n) for n in log.stdout.split(b'\0')}
+
         work, debris = [], []
         for rel in candidates:
+            if rel not in ever_deleted:
+                work.append(rel)
+                continue
             try:
                 # Present at HEAD means git still tracks it; whatever this
                 # path is, it is not a deletion.

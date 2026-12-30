@@ -98,7 +98,12 @@ def _deploy(args) -> int:
     # The resolved path, not config.working_dir: a config that reads "." was
     # printed back as "." while the build ran somewhere else entirely, and the
     # banner is where a caller checks which tree is about to be rebuilt.
-    print(f"  Working dir: {_resolve_work_dir(slug, config.working_dir)}")
+    if config.activation(target):
+        from services.release_service import ReleaseService
+        work_dir = ReleaseService().work_dir(slug, config, target)
+    else:
+        work_dir = _resolve_work_dir(slug, config.working_dir)
+    print(f"  Working dir: {work_dir}")
     print()
 
     result = service.deploy(slug, target=target, dry_run=dry_run,
@@ -147,9 +152,15 @@ def _rollback(args) -> int:
         print(f"  from {'r%s (%s)' % (now['id'], now['commit_hash']) if now else 'an unrecorded build'}")
         print(f"  to   r{then['id']} ({then['commit_hash']})")
         print("  Code only: the database stays as it is, and the secrets are the ones that build was uploaded with.")
-        if not getattr(args, 'yes', False) and input("\nProceed? [y/N] ").strip().lower() != 'y':
-            print("Cancelled")
-            return 0
+        if not getattr(args, 'yes', False):
+            try:
+                answer = input("\nProceed? [y/N] ")
+            except EOFError:
+                print("\nNobody to ask, so nothing was changed. Pass --yes to go ahead.")
+                return 1
+            if answer.strip().lower() != 'y':
+                print("Cancelled")
+                return 0
         done = service.rollback(args.slug, args.target, plan)
     except ReleaseError as e:
         print(f"Not rolled back: {e}", file=sys.stderr)

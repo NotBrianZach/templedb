@@ -150,6 +150,48 @@ class TestGitDeletionDebris(unittest.TestCase):
         self.assertEqual(debris, [rel])
         self.assertEqual(work, [])
 
+    def test_a_file_renamed_away_is_still_seen_as_deleted(self):
+        """git reports a rename as one entry, not a deletion, unless
+        told otherwise; the old name must still qualify."""
+        body = ''.join(f'line {i}\n' for i in range(40))
+        repo = tempfile.mkdtemp(prefix='templedb-gitdebris-mv-')
+        git(repo, 'init', '-q')
+        (Path(repo) / 'old.py').write_text(body)
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-qm', 'add')
+        git(repo, 'mv', 'old.py', 'new.py')
+        git(repo, 'commit', '-qm', 'rename')
+        self.write('old.py', body)
+        work, debris = FakeRepo(repo).split(self.tree, ['old.py'])
+        self.assertEqual(debris, ['old.py'])
+        self.assertEqual(work, [])
+
+    def test_awkward_names_are_found(self):
+        """Quoted or globbed, these would miss the deletion list."""
+        for rel in ('app/[token]/route.ts', 'docs/caf\u00e9 notes.md'):
+            with self.subTest(rel=rel):
+                repo = repo_with_added_then_deleted_file(rel, 'x\n')
+                self.write(rel, 'x\n')
+                work, debris = FakeRepo(repo).split(self.tree, [rel])
+                self.assertEqual(debris, [rel])
+
+    def test_git_is_not_run_once_per_file(self):
+        repo = repo_with_added_then_deleted_file('gone.py', 'x\n')
+        rels = [self.write(f'new_{i}.py', 'n\n') for i in range(200)]
+        real, calls = subprocess.run, []
+
+        def counted(*a, **k):
+            calls.append(a)
+            return real(*a, **k)
+
+        subprocess.run = counted
+        try:
+            work, debris = FakeRepo(repo).split(self.tree, rels)
+        finally:
+            subprocess.run = real
+        self.assertEqual(work, rels)
+        self.assertLessEqual(len(calls), 3)
+
 
 if __name__ == '__main__':
     unittest.main()
