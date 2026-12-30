@@ -1703,7 +1703,7 @@ class AgentCommands(Command):
             print(f"warning: email unavailable: {e}", file=sys.stderr)
             return
         try:
-            result = EmailService().drain(limit=50)
+            result = EmailService().drain(limit=50, force=False)
             if result["sent"] or result["failed"]:
                 print(f"notifications: sent={result['sent']} "
                       f"failed={result['failed']}")

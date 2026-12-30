@@ -1793,7 +1793,7 @@ class MCPServer:
         # set, and the next drain retries.
         try:
             from services.email_service import EmailService
-            EmailService().drain(limit=5)
+            EmailService().drain(limit=5, force=False)
         except Exception:
             pass
 

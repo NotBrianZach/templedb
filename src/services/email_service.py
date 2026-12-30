@@ -40,14 +40,22 @@ costs nothing and survives the loss of either file.
 With Gmail, SMTP_PASSWORD must be a 16-character App Password from
 myaccount.google.com/apppasswords (requires 2-Step Verification). The
 normal account password is rejected for SMTP AUTH.
+
+A refused password stops the drain. The scheduled drain then leaves the
+server alone until one of the SMTP secrets changes or a day has passed;
+`templedb ai agent notify test` and `notify drain` always try.
 """
+import hashlib
+import json
 import os
 import smtplib
+import ssl
 import subprocess
+import time
 from email.message import EmailMessage
 from typing import Optional
 
-from db_utils import query_one
+from db_utils import execute, query_all, query_one
 from services.base import BaseService
 
 
@@ -55,9 +63,57 @@ REQUIRED_KEYS = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "NOTIFY_TO_EMAIL")
 DEFAULT_PROJECT_SLUG = "templedb"
 DEFAULT_PROFILE = "default"
 
+# Where a refused login is remembered between scheduled drains.
+REFUSED_KEY = "email.login_refused"
+REFUSED_RETRY_S = 24 * 3600
+
+# More unsent mail than this from before yesterday goes out as one
+# message with a list, rather than as a flood of old news.
+DIGEST_OVER = 5
+
+# What a server answers when it will not have this user and password.
+_REFUSED_CODES = (534, 535)
+
 
 class EmailConfigError(RuntimeError):
     """Raised when SMTP config can't be read or decrypted."""
+
+
+class EmailLoginRefused(EmailConfigError):
+    """The server will not accept SMTP_USER with SMTP_PASSWORD."""
+
+
+def _login(server, user: str, password: str) -> None:
+    """Log in, and keep the server's own reason when it refuses.
+
+    `smtplib.login` tries every mechanism in turn. Gmail hangs up after
+    the first refusal, so the second try fails with "Connection
+    unexpectedly closed" and the 535 that explained it is lost.
+    """
+    server.ehlo_or_helo_if_needed()
+    offered = server.esmtp_features.get("auth", "").upper().split()
+    server.user, server.password = user, password
+    last = None
+    for mechanism, respond in (("PLAIN", server.auth_plain),
+                               ("LOGIN", server.auth_login),
+                               ("CRAM-MD5", server.auth_cram_md5)):
+        if mechanism not in offered:
+            continue
+        try:
+            code, reply = server.auth(mechanism, respond)
+        except smtplib.SMTPAuthenticationError as e:
+            if e.smtp_code in _REFUSED_CODES:
+                reason = (e.smtp_error or b"").decode(errors="replace")
+                raise EmailLoginRefused(
+                    f"the mail server refused SMTP_USER/SMTP_PASSWORD: "
+                    f"{e.smtp_code} {' '.join(reason.split())}"
+                ) from e
+            last = e
+            continue
+        if code in (235, 503):  # accepted, or already logged in
+            return
+    raise last or smtplib.SMTPNotSupportedError(
+        "the mail server offers no login method this can use")
 
 
 def _age_key_file() -> Optional[str]:
@@ -151,7 +207,6 @@ class EmailService(BaseService):
 
     def query_all_secrets(self, project_id: int, profile: str) -> dict:
         """Decrypt all text secrets for a project+profile."""
-        from db_utils import query_all
         rows = query_all(
             """SELECT sb.secret_name, sb.secret_blob
                  FROM project_secret_blobs psb
@@ -170,59 +225,175 @@ class EmailService(BaseService):
                 raise
         return out
 
+    def _connect(self):
+        """An open connection, encrypted and logged in."""
+        cfg = self.load_config()
+        port = int(cfg["SMTP_PORT"])
+        host = cfg["SMTP_HOST"]
+        context = ssl.create_default_context()
+        # 465 = implicit TLS; anything else uses STARTTLS.
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, timeout=30, context=context)
+        else:
+            server = smtplib.SMTP(host, port, timeout=30)
+        try:
+            if port != 465:
+                server.starttls(context=context)
+            _login(server, cfg["SMTP_USER"], cfg["SMTP_PASSWORD"])
+        except BaseException:
+            server.close()
+            raise
+        return server
+
+    def _message(self, subject: str, body_md: str,
+                 to: Optional[str] = None) -> EmailMessage:
+        cfg = self.load_config()
+        msg = EmailMessage()
+        # A header cannot hold a line break, and setting one raises.
+        msg["Subject"] = " ".join((subject or "").split())
+        msg["From"] = cfg["SMTP_FROM"]
+        msg["To"] = to or cfg["NOTIFY_TO_EMAIL"]
+        msg.set_content(body_md or "")
+        return msg
+
     def send(self, subject: str, body_md: str,
              to: Optional[str] = None) -> None:
         """Synchronously send one email. Raises on failure."""
-        cfg = self.load_config()
-        recipient = to or cfg["NOTIFY_TO_EMAIL"]
+        msg = self._message(subject, body_md, to)
+        with self._connect() as server:
+            server.send_message(msg)
 
-        msg = EmailMessage()
-        msg["Subject"] = subject
-        msg["From"] = cfg["SMTP_FROM"]
-        msg["To"] = recipient
-        msg.set_content(body_md or "")
+    def _config_mark(self) -> str:
+        """Changes when an SMTP secret does. Made from the encrypted
+        values, so it says nothing about the plain ones."""
+        rows = query_all(
+            """SELECT sb.secret_name, sb.secret_blob
+                 FROM project_secret_blobs psb
+                 JOIN secret_blobs sb ON psb.secret_blob_id = sb.id
+                 JOIN projects p ON p.id = psb.project_id
+                WHERE p.slug = ? AND psb.profile = ?
+                  AND sb.secret_name IN
+                      ('SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD')
+             ORDER BY sb.secret_name, sb.id""",
+            (self.project_slug, self.profile),
+        )
+        mark = hashlib.sha256()
+        for row in rows:
+            blob = row["secret_blob"]
+            blob = blob.encode() if isinstance(blob, str) else bytes(blob)
+            mark.update(row["secret_name"].encode() + b"\0" + blob + b"\0")
+        return mark.hexdigest()
 
-        port = int(cfg["SMTP_PORT"])
-        host = cfg["SMTP_HOST"]
+    def _check_not_refused(self) -> None:
+        """Raise if these same secrets were refused in the last day."""
+        row = query_one("SELECT value FROM system_config WHERE key = ?",
+                        (REFUSED_KEY,))
+        try:
+            refused = json.loads(row["value"]) if row else {}
+            waiting = (refused.get("mark") == self._config_mark()
+                       and time.time() - refused["at"] < REFUSED_RETRY_S)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return
+        if waiting:
+            raise EmailLoginRefused(
+                f"{refused.get('error')} -- not trying again until the SMTP "
+                f"secrets change or a day has passed; "
+                f"`templedb ai agent notify test` tries now")
 
-        # 465 = implicit TLS; anything else uses STARTTLS.
-        if port == 465:
-            with smtplib.SMTP_SSL(host, port, timeout=30) as s:
-                s.login(cfg["SMTP_USER"], cfg["SMTP_PASSWORD"])
-                s.send_message(msg)
-        else:
-            with smtplib.SMTP(host, port, timeout=30) as s:
-                s.starttls()
-                s.login(cfg["SMTP_USER"], cfg["SMTP_PASSWORD"])
-                s.send_message(msg)
+    def _remember_refusal(self, error: Exception) -> None:
+        execute(
+            """INSERT INTO system_config (key, value, description)
+               VALUES (?, ?, 'Last refused SMTP login; see email_service.py')
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (REFUSED_KEY, json.dumps({"at": time.time(),
+                                      "mark": self._config_mark(),
+                                      "error": str(error)})),
+        )
 
-        self.logger.info(f"sent email id={msg['Message-ID']!r} to={recipient}")
+    @staticmethod
+    def _digest(rows) -> tuple:
+        """Subject and body of the one message that stands for `rows`."""
+        lines = [f"{row['created_at']}  #{row['id']}  [{row['kind']}]  "
+                 f"{' '.join((row['subject'] or '').split())}" for row in rows]
+        return (
+            f"TempleDB: {len(rows)} older notifications",
+            "These could not be sent when they were written.\n"
+            "Read one in full with: templedb ai agent notify show <number>\n\n"
+            + "\n".join(lines) + "\n",
+        )
 
-    def drain(self, limit: int = 50) -> dict:
-        """Send all unsent rows. Returns {'sent': N, 'failed': M, 'errors': [...]}.
+    def drain(self, limit: int = 50, force: bool = True) -> dict:
+        """Send unsent rows. Returns {'sent': N, 'failed': M, 'errors': [...]}.
 
-        Does not raise on individual send failures — records them on the
-        row via mark_notification_send_failed and continues. Raises only
-        on config errors that block everything (no key file, missing
-        secrets), so a broken config surfaces on the first tick.
+        One connection carries them all. Rows never tried go first, and
+        the newest of those, so one bad message or an old backlog cannot
+        hold up today's. A large backlog goes last, as one digest.
+
+        A message the server rejects is recorded on its row and the rest
+        go on. Raises EmailConfigError, with every row left unsent, when
+        nothing can be sent: no key file, missing secrets, or a refused
+        login. With `force=False`, for callers on a timer, a login that
+        was refused is not repeated (see `_check_not_refused`).
         """
         from agent import store as _store
 
         # Fail fast on config so the caller sees why nothing sent.
         self.load_config()
+        if not force:
+            self._check_not_refused()
 
-        rows = _store.list_notifications_to_send(limit=limit)
+        old = _store.list_old_notifications_to_send()
+        if len(old) <= DIGEST_OVER:
+            old = []
+        in_digest = {row["id"] for row in old}
+        rows = [row for row in
+                _store.list_notifications_to_send(limit=limit + len(old))
+                if row["id"] not in in_digest][:limit]
+        mails = [([row], row["subject"], row["body_md"]) for row in rows]
+        if old:
+            mails.append((old, *self._digest(old)))
+
         sent = 0
         failed = 0
         errors = []
-        for row in rows:
+        if not mails:
+            return {"sent": sent, "failed": failed, "errors": errors}
+
+        try:
+            server = self._connect()
+        except EmailLoginRefused as e:
+            self._remember_refusal(e)
+            _store.note_notifications_unsent(e)
+            raise
+        except (OSError, smtplib.SMTPException) as e:
+            # No message was at fault, so none is charged an attempt.
+            _store.note_notifications_unsent(e)
+            raise EmailConfigError(f"cannot reach the mail server: {e}") from e
+
+        try:
+            for group, subject, body in mails:
+                ids = [row["id"] for row in group]
+                try:
+                    server.send_message(self._message(subject, body))
+                except Exception as e:
+                    for row_id in ids:
+                        _store.mark_notification_send_failed(row_id, e)
+                    failed += len(ids)
+                    errors.append({"id": ids[0], "error": str(e)})
+                    self.logger.error(f"email send failed id={ids[0]}: {e}")
+                    # SMTPException is an OSError too, so a mere
+                    # rejection has to be told from a lost connection.
+                    if (isinstance(e, smtplib.SMTPServerDisconnected)
+                            or not isinstance(e, smtplib.SMTPException)
+                            and isinstance(e, OSError)):
+                        break  # the rest are tried next time
+                    continue
+                for row_id in ids:
+                    _store.mark_notification_sent(row_id)
+                sent += len(ids)
+        finally:
             try:
-                self.send(row["subject"], row["body_md"])
-                _store.mark_notification_sent(row["id"])
-                sent += 1
-            except Exception as e:
-                _store.mark_notification_send_failed(row["id"], e)
-                failed += 1
-                errors.append({"id": row["id"], "error": str(e)})
-                self.logger.error(f"email send failed id={row['id']}: {e}")
+                server.quit()
+            except (OSError, smtplib.SMTPException):
+                server.close()
         return {"sent": sent, "failed": failed, "errors": errors}

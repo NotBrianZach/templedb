@@ -1271,12 +1271,34 @@ def list_notifications(limit=50, unsent_only=False):
 
 
 def list_notifications_to_send(limit=50):
-    """Unsent rows, oldest first. Used by the drain worker."""
+    """Unsent rows, least tried first and then newest first.
+
+    Oldest first let the 50 oldest failures use up every drain, so
+    nothing newer was ever tried.
+    """
     return query_all(
         """SELECT * FROM agent_notifications
            WHERE sent_at IS NULL
-           ORDER BY created_at ASC LIMIT ?""",
+           ORDER BY send_attempts ASC, id DESC LIMIT ?""",
         (limit,),
+    )
+
+
+def list_old_notifications_to_send():
+    """Unsent rows written more than a day ago, oldest first."""
+    return query_all(
+        """SELECT * FROM agent_notifications
+           WHERE sent_at IS NULL
+             AND datetime(created_at) < datetime('now', '-1 day')
+           ORDER BY id"""
+    )
+
+
+def note_notifications_unsent(error):
+    """Say why nothing was sent, without charging any row an attempt."""
+    execute(
+        "UPDATE agent_notifications SET send_error = ? WHERE sent_at IS NULL",
+        (str(error)[:2000],),
     )
 
 
