@@ -803,6 +803,8 @@ def register(cli):
     rollback_parser.add_argument('slug', help='Project slug')
     rollback_parser.add_argument('--target', default='production', help='Deployment target (default: production)')
     rollback_parser.add_argument('--to-id', type=int, help='Deployment ID to rollback to (default: previous successful)')
+    rollback_parser.add_argument('--to-release', metavar='ID',
+                                 help="Release to go back to, for an app with releases (see 'deploy releases')")
     rollback_parser.add_argument('--reason', help='Reason for rollback')
     rollback_parser.add_argument('--yes', action='store_true', help='Skip confirmation prompt')
     cli.commands['deploy.rollback'] = deploy_handler.rollback

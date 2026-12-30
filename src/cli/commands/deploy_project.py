@@ -35,6 +35,18 @@ def register_under_deploy(subparsers, cli):
                                 help='Initialize deploy config for a project')
     cli.commands['deploy.project'] = _deploy_or_init
 
+    promote_parser = subparsers.add_parser(
+        'promote', help='Give production the build that staging has, without building again')
+    promote_parser.add_argument('slug', help='Project slug')
+    promote_parser.add_argument('--to', dest='target', default='production', help='Target that receives it (default: production)')
+    promote_parser.add_argument('--force', action='store_true', help='Promote even if it is older than what is live')
+    cli.commands['deploy.promote'] = _promote
+
+    releases_parser = subparsers.add_parser('releases', help='Show uploaded builds and which target has which')
+    releases_parser.add_argument('slug', help='Project slug')
+    releases_parser.add_argument('--limit', type=int, default=10, help='How many to show (default: 10)')
+    cli.commands['deploy.releases'] = _releases
+
     # deploy project-config [slug] [--set JSON]
     config_parser = subparsers.add_parser(
         'project-config',
@@ -99,6 +111,71 @@ def _deploy(args) -> int:
         print(f"Deploy failed: {result.error}", file=sys.stderr)
 
     return 0 if result.success else 1
+
+
+def _promote(args) -> int:
+    from services.release_service import ReleaseError, ReleaseService
+    try:
+        done = ReleaseService().promote(args.slug, args.target, force=args.force)
+    except ReleaseError as e:
+        print(f"Not promoted: {e}", file=sys.stderr)
+        return 1
+    _say_live(args.slug, args.target, done)
+    return 0
+
+
+def _say_live(slug, target, done) -> None:
+    print(f"\n{target} has r{done['release']['id']} ({done['release']['commit_hash']})\n  {done['address']}")
+    print("  For a few minutes some requests may still get the old one.")
+    if done['previous']:
+        print(f"  Undo: templedb deploy rollback {slug} --target {target} --to-release r{done['previous']['id']}")
+
+
+def _rollback(args) -> int:
+    """deploy rollback, for a target that has releases."""
+    from services.release_service import ReleaseError, ReleaseService
+    service = ReleaseService()
+    try:
+        if getattr(args, 'to_id', None):
+            raise ReleaseError("--to-id names a deployment. This project has releases: use --to-release")
+        wanted = getattr(args, 'to_release', None)
+        if wanted is not None and not str(wanted).removeprefix('r').isdigit():
+            raise ReleaseError(f"'{wanted}' is not a release id")
+        plan = service.rollback_plan(args.slug, args.target, int(str(wanted).removeprefix('r')) if wanted else None)
+        now, then = plan['current'], plan['release']
+        print(f"Roll back {args.slug} {args.target}")
+        print(f"  from {'r%s (%s)' % (now['id'], now['commit_hash']) if now else 'an unrecorded build'}")
+        print(f"  to   r{then['id']} ({then['commit_hash']})")
+        print("  Code only: the database stays as it is, and the secrets are the ones that build was uploaded with.")
+        if not getattr(args, 'yes', False) and input("\nProceed? [y/N] ").strip().lower() != 'y':
+            print("Cancelled")
+            return 0
+        done = service.rollback(args.slug, args.target, plan)
+    except ReleaseError as e:
+        print(f"Not rolled back: {e}", file=sys.stderr)
+        return 1
+    _say_live(args.slug, args.target, done)
+    return 0
+
+
+def _releases(args) -> int:
+    from services.release_service import ReleaseError, ReleaseService
+    try:
+        found = ReleaseService().releases(args.slug, args.limit)
+    except ReleaseError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    if found['releases']:
+        print(f"{'RELEASE':<9}{'COMMIT':<18}{'UPLOADED (UTC)':<21}ON")
+    else:
+        print(f"No releases of {args.slug} yet")
+    for r in found['releases']:
+        # A build that something else uploaded has no build record, only the day we first saw it.
+        when = r['created_at'] if r['config_hash'] else 'not by TempleDB'
+        print(f"{'r%s' % r['id']:<9}{r['commit_hash']:<18}{when:<21}{', '.join(r['on'])}".rstrip())
+    for note in found['notes']:
+        print(f"  {note}")
+    return 0
 
 
 def _init(args) -> int:

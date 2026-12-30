@@ -261,7 +261,7 @@ class DeploymentPipelineService:
               AND COALESCE(error_message, '') <> 'dry run'
               AND id < (SELECT MAX(id) FROM deployment_history
                         WHERE project_id = ? AND target_name = ?
-                          AND COALESCE(error_message, '') <> 'dry run')
+                          AND status <> 'dry_run' AND COALESCE(error_message, '') <> 'dry run')
             ORDER BY id DESC LIMIT 1
         """, (project_id, target, project_id, target))
 

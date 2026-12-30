@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -33,7 +33,8 @@ _ENV_REF_PATTERNS = [
     re.compile(r"\benv\.([A-Z][A-Z0-9_]*)"),
 ]
 _SCAN_EXTENSIONS = {'.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'}
-_SCAN_SKIP_DIRS = {'node_modules', '.next', '.open-next', 'dist', 'build', '.turbo'}
+# tests and public never run on the server; tests name test-account passwords.
+_SCAN_SKIP_DIRS = {'node_modules', '.next', '.open-next', 'dist', 'build', '.turbo', 'tests', 'public'}
 
 
 def _derive_worker_secrets(
@@ -100,7 +101,7 @@ def _derive_worker_secrets(
             continue
         if path.suffix not in _SCAN_EXTENSIONS:
             continue
-        if any(part in _SCAN_SKIP_DIRS for part in path.parts):
+        if any(part in _SCAN_SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         if active_paths is not None and path.resolve() not in active_paths:
             continue
@@ -218,6 +219,19 @@ class AppDeployConfig:
     worker_secrets_extra: List[str] = field(default_factory=list)  # secrets not detectable via code scan (build scripts, dynamic lookups). Merged into the derived set.
     worker_name: Optional[str] = None  # e.g. "aireadalong" for wrangler --name
     targets: Optional[Dict[str, dict]] = None  # targets these commands deploy to; None means production only
+    check_paths: List[str] = field(default_factory=lambda: ['/'])  # pages that must answer 200 after a release
+
+    # What a target may set for itself. static_env is merged, the rest replace.
+    PER_TARGET = ('build_cmd', 'deploy_cmd', 'worker_name', 'pre_deploy_test', 'check_paths')
+
+    def for_target(self, target: Optional[str]) -> 'AppDeployConfig':
+        own = (self.targets or {}).get(target) or {}
+        return replace(self, static_env={**self.static_env, **own.get('static_env', {})},
+                       **{k: own[k] for k in self.PER_TARGET if k in own})
+
+    def activation(self, target: Optional[str]) -> Optional[str]:
+        """'preview' or 'live' for a target with releases (services/release_service.py)."""
+        return ((self.targets or {}).get(target) or {}).get('activate')
 
     def refuse_target(self, target: str) -> Optional[str]:
         """Why this config cannot deploy to `target`, or None if it can.
@@ -248,6 +262,7 @@ class AppDeployConfig:
             worker_secrets_extra=d.get('worker_secrets_extra', []),
             worker_name=d.get('worker_name'),
             targets=d.get('targets'),
+            check_paths=d.get('check_paths') or ['/'],
         )
 
     def to_dict(self) -> dict:
@@ -264,6 +279,7 @@ class AppDeployConfig:
             'worker_secrets_extra': self.worker_secrets_extra,
             'worker_name': self.worker_name,
             **({} if self.targets is None else {'targets': self.targets}),
+            **({} if self.check_paths == ['/'] else {'check_paths': self.check_paths}),
         }
 
 
@@ -334,7 +350,17 @@ class AppDeployService(BaseService):
         This replaces the bash _source_vars/_source_secrets pattern with
         direct DB queries — no subprocess, no dotenv parsing, no silent failures.
         """
-        env = dict(os.environ)  # inherit current env
+        stored, defaults = self._load_env(project_slug, config, target)
+        return {**defaults, **os.environ, **stored}
+
+    def stored_env(self, project_slug: str, config: AppDeployConfig, target: str) -> Dict[str, str]:
+        """Only what TempleDB holds, without this process's own environment."""
+        stored, defaults = self._load_env(project_slug, config, target)
+        return {**defaults, **stored}
+
+    def _load_env(self, project_slug: str, config: AppDeployConfig, target: str) -> tuple:
+        env: Dict[str, str] = {}
+        defaults: Dict[str, str] = {}  # global vars: anything else outranks them
 
         # Helper: load vars for a project slug
         def _load_vars(slug: str):
@@ -353,7 +379,7 @@ class AppDeployService(BaseService):
             for row in rows:
                 name = _strip_target(row['var_name'])
                 if name and '.' not in name and ':' not in row['var_name']:
-                    env.setdefault(name, row['var_value'] or '')
+                    defaults.setdefault(name, row['var_value'] or '')
 
             # Project vars
             rows = db_utils.query_all("""
@@ -404,18 +430,29 @@ class AppDeployService(BaseService):
         # Static env overrides (from config)
         env.update(config.static_env)
 
-        return env
+        return env, defaults
 
-    def _sync_from_checkout(self, project_slug: str, work_dir: str) -> None:
+    def _sync_from_checkout(self, project_slug: str, work_dir: str, strict: bool = False) -> None:
         """Sync source files from the materialized checkout to the deploy working dir.
 
         First materializes from DB to ensure the checkout is current, then
         rsyncs source files (excluding node_modules, build artifacts, etc.)
         into the FHS deploy working directory.
+
+        strict raises where the default warns and builds what is there: a
+        release is recorded as a commit, so it must be that commit.
         """
+        def problem(message):
+            if strict:
+                from services.release_service import ReleaseError
+                raise ReleaseError(message)
+            self.logger.warning(message)
+
         real_home = Path(os.path.expanduser("~"))
         checkout_base = real_home / ".config" / "templedb" / "checkouts" / project_slug
         if not checkout_base.exists():
+            if strict:
+                problem(f"No checkout found at {checkout_base}. Publish first: templedb publish run {project_slug}")
             self.logger.info(f"No checkout found at {checkout_base}, skipping sync")
             return
 
@@ -425,22 +462,21 @@ class AppDeployService(BaseService):
             sys_svc = SystemService()
             sys_svc.materialize_from_db(project_slug, force=True)
         except Exception as e:
-            self.logger.warning(f"Materialize failed, syncing from existing checkout: {e}")
+            problem(f"Materialize failed, syncing from existing checkout: {e}")
 
         # Determine source dir: if work_dir ends with a subdir (e.g. /frontend),
         # sync from the corresponding subdir of the checkout
         work_path = Path(work_dir)
         # The FHS deploy path pattern is:
-        #   ~/.local/share/templedb/fhs-deployments/{slug}/working[/subdir]
-        fhs_base = _fhs_work_dir(project_slug)
-        if work_path != fhs_base and str(work_path).startswith(str(fhs_base)):
-            subdir = work_path.relative_to(fhs_base)
-            src_dir = checkout_base / subdir
+        #   ~/.local/share/templedb/fhs-deployments/{slug}/{working or a target}[/subdir]
+        fhs_base = _fhs_work_dir(project_slug).parent
+        if work_path != fhs_base and work_path.is_relative_to(fhs_base):
+            src_dir = checkout_base.joinpath(*work_path.relative_to(fhs_base).parts[1:])
         else:
             src_dir = checkout_base
 
         if not src_dir.exists():
-            self.logger.warning(f"Source dir {src_dir} not found, skipping sync")
+            problem(f"Source dir {src_dir} not found, skipping sync")
             return
 
         # rsync source files, excluding build artifacts and deps
@@ -456,7 +492,7 @@ class AppDeployService(BaseService):
             subprocess.run(cmd, check=True, capture_output=True, text=True)
             self.logger.info(f"Synced {src_dir} → {work_dir}")
         except subprocess.CalledProcessError as e:
-            self.logger.warning(f"rsync failed: {e.stderr}")
+            problem(f"rsync failed: {e.stderr}")
 
     def _acquire_work_dir_lock(self, project_slug: str, work_dir: str,
                                target: str) -> tuple:
@@ -551,6 +587,10 @@ class AppDeployService(BaseService):
         if refusal:
             return AppDeployResult(success=False, duration_seconds=time.time() - start,
                                    error=refusal)
+        if config.activation(target):
+            from services.release_service import ReleaseService
+            return ReleaseService().deploy(project_slug, target, dry_run=dry_run, skip_tests=skip_tests)
+        config = config.for_target(target)
 
         work_dir = _resolve_work_dir(project_slug, config.working_dir)
         if not os.path.isdir(work_dir):
@@ -646,7 +686,7 @@ class AppDeployService(BaseService):
             print(f"  Build: {config.build_cmd}")
             print(f"  Deploy: {config.deploy_cmd}")
             print(f"  Env vars loaded: {len(env) - len(os.environ)} project-specific")
-            tracker.complete_deployment(deployment_id, success=True, notes="dry run")
+            tracker.complete_deployment(deployment_id, success=True, status='dry_run')
             return AppDeployResult(
                 success=True,
                 duration_seconds=time.time() - start,

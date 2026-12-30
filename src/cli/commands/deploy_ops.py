@@ -745,6 +745,14 @@ WantedBy=timers.target
             to_id = args.to_id if hasattr(args, 'to_id') and args.to_id else None
             reason = args.reason if hasattr(args, 'reason') and args.reason else None
 
+            from services.release_service import ReleaseService
+            if ReleaseService().manages(project_slug, target):
+                from cli.commands.deploy_project import _rollback
+                return _rollback(args)
+            if getattr(args, 'to_release', None):
+                print(f"Cannot roll back: {project_slug} has no releases for {target}")
+                return 1
+
             pipeline = DeploymentPipelineService()
             target_deployment, refusal = pipeline.check_rollback(project_slug, target, to_id)
             if refusal:

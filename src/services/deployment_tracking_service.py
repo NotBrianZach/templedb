@@ -143,6 +143,7 @@ class DeploymentTrackingService(BaseService):
         work_dir: Optional[Path] = None,
         commit_hash: Optional[str] = None,
         started_at: Optional[str] = None,
+        deployment_type: str = 'standard',
     ) -> int:
         """
         Start tracking a deployment.
@@ -172,9 +173,9 @@ class DeploymentTrackingService(BaseService):
             INSERT INTO deployment_history (
                 project_id, target_name, deployment_type, deployed_by,
                 status, cathedral_checksum, commit_hash, started_at
-            ) VALUES (?, ?, 'standard', ?, 'in_progress', ?, ?,
+            ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?,
                       COALESCE(?, CURRENT_TIMESTAMP))
-        """, (project_id, target, deployed_by, deployment_hash, commit_hash,
+        """, (project_id, target, deployment_type, deployed_by, deployment_hash, commit_hash,
               started_at))
 
         logger.info(f"📝 Started tracking deployment {deployment_id}")
@@ -209,10 +210,11 @@ class DeploymentTrackingService(BaseService):
         success: bool,
         exit_code: int = 0,
         duration_seconds: Optional[float] = None,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        status: Optional[str] = None,
     ):
-        """Mark deployment as complete"""
-        status = 'success' if success else 'failed'
+        """Mark deployment as complete. A dry run passes status='dry_run': it deployed nothing."""
+        status = status or ('success' if success else 'failed')
 
         duration_ms = int(duration_seconds * 1000) if duration_seconds else None
         db_utils.execute("""

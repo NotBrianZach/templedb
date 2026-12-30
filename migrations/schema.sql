@@ -900,7 +900,7 @@ CREATE TABLE IF NOT EXISTS deployment_history (
     error_message TEXT,
 
     -- Snapshot of deployed state
-    deployment_snapshot TEXT, branch_name TEXT, triggered_by TEXT DEFAULT 'manual',  -- JSON snapshot of what was deployed
+    deployment_snapshot TEXT, branch_name TEXT, triggered_by TEXT DEFAULT 'manual', release_id INTEGER REFERENCES releases(id) ON DELETE SET NULL, previous_release_id INTEGER REFERENCES releases(id) ON DELETE SET NULL,  -- JSON snapshot of what was deployed
 
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
@@ -2217,6 +2217,18 @@ CREATE TABLE IF NOT EXISTS relations (
     CHECK (sync_scope IN ('fleet', 'machine-local', 'none')),
 
     UNIQUE(from_entity_id, kind, to_entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS releases (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id    INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    built_for     TEXT NOT NULL,       -- target it was uploaded for
+    commit_hash   TEXT NOT NULL,
+    platform      TEXT NOT NULL,
+    platform_id   TEXT NOT NULL,       -- the platform's own id for the build
+    config_hash   TEXT,                -- what the build saw, hashed. NULL: not built by TempleDB
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (project_id, platform, platform_id)
 );
 
 CREATE TABLE IF NOT EXISTS report_implementations (

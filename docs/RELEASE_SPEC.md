@@ -1,6 +1,6 @@
 # Releases: staging, promote, rollback
 
-**Status:** Agreed 2026-12-29. Phase 0 built, phases 1 to 3 not started
+**Status:** Agreed 2026-12-29. Phases 0 and 1 built, 2 and 3 not started
 **Date:** 2026-12-29
 **Scope:** apps deployed by `templedb deploy project` (today `bza` and
 `woofs_projects`). NixOS machines are out of scope: they have generations.
@@ -23,9 +23,9 @@ apps, they do not work. This spec mostly makes them true.
 
 ---
 
-## 1. What exists today
+## 1. What existed before
 
-Checked on 2026-12-29 against the code and the live database.
+Checked on 2026-12-29, before Phase 0, against the code and the live database.
 
 | Piece | State for bza and woofs |
 |---|---|
@@ -72,7 +72,8 @@ Three rules follow.
 ## 3. Configuration
 
 `app_deploy` gains `targets`. Anything a target does not set comes from the
-project level, so a config without `targets` keeps working for `production` only.
+project level, so a config without `targets` keeps working for `production` only. A target with
+no `activate` has no releases and is deployed with `deploy_cmd`, as before.
 
 ```json
 {
@@ -93,16 +94,20 @@ project level, so a config without `targets` keeps working for `production` only
 | `promote_from` | The target whose release this one accepts. |
 | `data` | Which target's database this one uses. If it is not its own, `deploy project` and `promote` say so. |
 | `static_env`, `deploy_cmd`, `worker_name` | As now, but may be set per target. |
+| `alias` | Name of the preview address. The target's own name if not set. |
 | `check_paths` | Pages that must answer 200 after a target changes. |
 
 URLs stay in `deployment_targets.access_url`. A target must exist in both places,
-and `deploy targets show` reports one that does not.
+and a release to one with no address is refused.
+
+A preview is built with the variables of the target that promotes from it, since
+that is where the same build ends up. `BUILD_SHA` is set to the commit.
 
 ---
 
 ## 4. Platforms
 
-Each platform implements five operations. The commands call these and know
+Each platform implements these operations. The commands call these and know
 nothing about Cloudflare.
 
 ```python
@@ -111,8 +116,8 @@ class ReleaseBackend:
     def upload(self, build, target) -> str: ...      # returns the platform id
     def activate(self, platform_id, target): ...
     def current(self, target) -> str: ...            # asked live
-    def address(self, target) -> str: ...
     def exists(self, platform_id) -> bool: ...       # can it still be pointed at?
+    def commit_of(self, platform_id): ...            # for builds something else uploaded
 ```
 
 | Platform | Upload | Activate | Promote |
@@ -167,11 +172,12 @@ complete.
 ### `deploy rollback <slug> [--to-release ID]`
 
 For an app with a release backend, activate the release the target had before.
-No build. The refusal in `DeploymentPipelineService.rollback` goes, and every
-check moves ahead of the "Proceed?" question.
+No build, and every check comes before the "Proceed?" question. A second rollback
+goes further back, not forward again. After a promote that failed before anything
+changed it refuses, since going back would then skip what is live.
 
-Rollback moves code only. It prints that the database and stored secrets have not
-gone back.
+Rollback moves code only. It prints that the database has not gone back, and that
+the secrets are the ones that build was uploaded with.
 
 ### `deploy releases <slug>`
 
@@ -196,19 +202,22 @@ CREATE TABLE releases (
     commit_hash   TEXT NOT NULL,
     platform      TEXT NOT NULL,
     platform_id   TEXT NOT NULL,
-    config_hash   TEXT NOT NULL,      -- names and values the build saw, hashed
+    config_hash   TEXT,               -- names and values the build saw, hashed. NULL: not built here
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (project_id, platform, platform_id)
 );
 ALTER TABLE deployment_history ADD COLUMN release_id INTEGER REFERENCES releases(id);
+ALTER TABLE deployment_history ADD COLUMN previous_release_id INTEGER REFERENCES releases(id);
 ```
 
 `commit_hash` is `NOT NULL` on purpose. 386 of bza's 393 successful production
 rows have none, and those can never be rolled back to.
 
 `deployment_history.deployment_type` gains `promote` and `rollback`. A dry run
-gets the status `dry_run`: `deploy project --dry-run` currently records `success`,
-and drops the note that would tell it apart.
+gets the status `dry_run`. It used to be recorded as `success`.
+
+`previous_release_id` is what the target had, and what a rollback goes to. When
+that build was put there by something else, a row is added for it.
 
 ---
 
