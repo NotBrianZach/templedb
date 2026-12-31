@@ -1,5 +1,11 @@
 import unittest
 from unittest.mock import patch
+import pytest
+
+# The bare pytest shell has no fastapi, and an ImportError here aborts the
+# whole run at collection. The flake devShell and CI both have it.
+pytest.importorskip("fastapi")
+
 from fastapi import HTTPException
 from starlette.requests import Request
 from gui_pages import transfer_lab as lab

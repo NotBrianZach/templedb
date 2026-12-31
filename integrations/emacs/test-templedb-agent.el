@@ -36,10 +36,10 @@
      ,@body))
 
 (defun templedb-agent-test--buffer-of-conversation ()
-  "Return the buffer substring between the Conversation and Next Prompt anchors."
+  "Return the text of the Conversation section."
   (buffer-substring-no-properties
    (templedb-agent--find-section 'conversation)
-   (templedb-agent--find-section 'next-prompt)))
+   (templedb-agent--end-of-conversation)))
 
 (defun templedb-agent-test--other-buckets-past-eoc ()
   "Return positions of any `*** Other' heading past end-of-conversation."
@@ -64,10 +64,10 @@
                              templedb-agent--section-order)))
       (should (equal positions (sort (copy-sequence positions) #'<))))))
 
-(ert-deftest templedb-agent-test/end-of-conversation-equals-next-prompt-anchor ()
+(ert-deftest templedb-agent-test/end-of-conversation-is-the-goal-anchor ()
   (templedb-agent-test--in-buffer
     (should (= (templedb-agent--end-of-conversation)
-               (templedb-agent--find-section 'next-prompt)))))
+               (templedb-agent--find-section 'goal)))))
 
 (ert-deftest templedb-agent-test/anchors-survive-user-typed-headings-in-conversation ()
   "Regression: typing a `* Next Prompt' line inside Conversation used to
@@ -79,7 +79,7 @@ region. With anchors, this is impossible."
     (let ((inhibit-read-only t))
       (insert "* Next Prompt\n"))
     ;; The REAL Next Prompt anchor should still be found and used.
-    (let ((real-np (templedb-agent--find-section 'next-prompt)))
+    (let ((real-np (templedb-agent--find-section 'goal)))
       (should (integerp real-np))
       (should (= (templedb-agent--end-of-conversation) real-np))
       (should (> real-np (point))))))
@@ -675,9 +675,8 @@ invisible to the watcher."
 
 (ert-deftest templedb-agent-test/prompt-point-lands-in-the-body ()
   "An empty Next Prompt must put the cursor past BOTH the heading and
-the blank line under it: `--get-prompt-text' matches
-`^* Next Prompt\\n\\n', so text typed any earlier makes `send' report an
-empty prompt."
+the blank line under it: text typed on the heading is not in the body,
+so `send' would report an empty prompt."
   (templedb-agent-test--in-buffer
     (let* ((anchor (templedb-agent--find-section 'next-prompt))
            (pos (templedb-agent--prompt-point)))
@@ -697,6 +696,100 @@ prompt-focus, so the binding and the motion both have to hold."
     (goto-char (point-min))
     (templedb-agent-focus-prompt)
     (should (= (point) (templedb-agent--prompt-point)))))
+
+;;;; What is on screen around the prompt
+
+(ert-deftest templedb-agent-test/goal-and-context-are-directly-above-the-prompt ()
+  (templedb-agent-test--in-buffer
+    (templedb-agent--restore-conversation
+     '(((role . "user") (content_text . "hi"))
+       ((role . "assistant") (content_text . "hello"))) nil)
+    (let ((at (mapcar #'templedb-agent--find-section
+                      '(guide now conversation goal context next-prompt findings))))
+      (should (equal at (sort (copy-sequence at) #'<))))
+    (should (string-match-p "hello" (templedb-agent-test--buffer-of-conversation)))
+    (should-not (string-match-p "\\* Goal" (templedb-agent-test--buffer-of-conversation)))))
+
+(ert-deftest templedb-agent-test/a-message-that-quotes-a-heading-is-not-the-section ()
+  "Goal and Next Prompt come after the Conversation, so looking for
+their headings from the top would find a quoted one first."
+  (templedb-agent-test--in-buffer
+    (templedb-agent--restore-conversation
+     '(((role . "user") (content_text . "hi"))
+       ((role . "assistant")
+        (content_text . "x\n* Goal\n\nquoted\n\n* Next Prompt\n\nquoted\n\n* Notes\n\nquoted\n"))) nil)
+    (should-not (templedb-agent--get-goal-text))
+    (should (equal (templedb-agent--get-prompt-text) ""))
+    (templedb-agent--set-section-text "Goal" "ship it")
+    (templedb-agent--set-section-text "Notes" "mine")
+    (templedb-agent--fill-next-prompt "go")
+    (should (equal (templedb-agent--get-section-text "Goal") "ship it"))
+    (should (equal (templedb-agent--get-goal-text) "ship it"))
+    (should (equal (templedb-agent--get-section-text "Notes") "mine"))
+    (should (equal (templedb-agent--get-prompt-text) "go"))
+    (should (= (point) (templedb-agent--prompt-point)))
+    (should (string-match-p "\\* Goal\n\nquoted" (templedb-agent-test--buffer-of-conversation)))))
+
+(ert-deftest templedb-agent-test/a-buffer-in-the-old-order-is-not-damaged ()
+  "Loading a new version leaves open sessions drawn as they were."
+  (templedb-agent-test--in-buffer
+    (let ((new templedb-agent--section-order)
+          (templedb-agent--section-order
+           '(guide now goal context conversation next-prompt)))
+      (erase-buffer)
+      (dolist (id templedb-agent--section-order)
+        (templedb-agent--insert-section id (templedb-agent--section-title id))
+        (insert (format "\n%s text\n\n" id)))
+      (setq templedb-agent--section-order new)
+      (templedb-agent--set-now "Working")
+      (should (equal (templedb-agent--get-section-text "Now") "Working"))
+      (should (equal (templedb-agent--get-goal-text) "goal text"))
+      (should (equal (templedb-agent--get-section-text "Context") "context text"))
+      (should (equal (templedb-agent--get-prompt-text) "next-prompt text"))
+      (should (= (templedb-agent--end-of-conversation)
+                 (templedb-agent--find-section 'next-prompt))))))
+
+(ert-deftest templedb-agent-test/rendering-again-keeps-what-was-typed ()
+  "The cursor starts in the prompt, so people type before the session
+exists, and creating it renders the buffer again."
+  (templedb-agent-test--in-buffer
+    (goto-char (templedb-agent--prompt-point))
+    (insert "first line\nsecond")
+    (templedb-agent--set-goal "a goal")
+    (templedb-agent--render-buffer)
+    (should (equal (templedb-agent--get-prompt-text) "first line\nsecond"))
+    (should (equal (templedb-agent--get-goal-text) "a goal"))
+    (templedb-agent--show-prompt)
+    (should (looking-back "second" (line-beginning-position)))))
+
+(ert-deftest templedb-agent-test/context-shows-a-line-per-item ()
+  (cl-letf (((symbol-function 'templedb-agent--query-project-stats)
+             (lambda (slug) (list :name slug :files 3 :lines 9 :commits 2)))
+            ((symbol-function 'templedb-agent--query-detail)
+             (lambda (_) "abc a commit")))
+    (with-temp-buffer
+      (templedb-agent-mode)
+      (setq templedb-agent--projects '("one" "two"))
+      (templedb-agent--render-buffer)
+      (dolist (again '(nil t))
+        (when again (templedb-agent--render-context-section))
+        (let ((shown (lambda (text)
+                       (save-excursion
+                         (goto-char (templedb-agent--find-section 'context))
+                         (search-forward text)
+                         (not (invisible-p (match-beginning 0)))))))
+          (should (funcall shown "** one"))
+          (should (funcall shown "ACTIVE Recent Commits"))
+          (should (funcall shown "OFF File Tree"))
+          (should-not (funcall shown ":SLUG:"))
+          (should-not (funcall shown "abc a commit"))
+          (should (funcall shown "** two"))
+          (goto-char (templedb-agent--find-section 'context))
+          (search-forward "** two")
+          (search-forward "File Tree")
+          (should (invisible-p (match-beginning 0)))
+          (should-not (invisible-p (templedb-agent--find-section 'next-prompt)))
+          (should-not (invisible-p (templedb-agent--prompt-point))))))))
 
 ;;;; Buffer names and spacemacs layouts
 ;;

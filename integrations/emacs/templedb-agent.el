@@ -89,13 +89,17 @@ robust to user-typed content that looks like a heading.")
 ;; inside a section, to renaming, and to reordering.
 
 (defconst templedb-agent--section-order
-  '(guide now goal context conversation next-prompt
+  '(guide now conversation goal context next-prompt
     findings decisions evidence todo open-questions
     notes scratch)
   "Fixed top-level sections in display order.
 Dynamic sections (agent-created at runtime) are appended after this
 list at runtime via `--dynamic-section-order'; use
 `templedb-agent--all-section-ids' when you need the full live order.
+
+Goal and Context come after the Conversation, directly above Next
+Prompt: everything the next message will be sent with is on screen
+while it is being written, however long the conversation is.
 
 The three agent-writable sections (findings, todo, open-questions)
 sit directly after the user's Next Prompt so their content is visible
@@ -146,25 +150,39 @@ For dynamic sections (`dynamic:NAME'), extracts NAME from the symbol."
   "Return the buffer position of the anchored section heading for ID, or nil."
   (text-property-any (point-min) (point-max) 'templedb-section id))
 
+(defun templedb-agent--section-body-start (id)
+  "Return the position where section ID's text starts, or nil.
+That is past the heading and the blank line under it. Found by anchor:
+the Conversation comes before Goal, Context and Next Prompt, and a
+message that quotes `* Goal' would be found first by a search."
+  (when-let ((start (templedb-agent--find-section id)))
+    (save-excursion
+      (goto-char start)
+      (forward-line 1)
+      (when (looking-at "\n") (forward-char 1))
+      (point))))
+
+(defun templedb-agent--section-id (title)
+  "Return the id of the fixed section called TITLE."
+  (car (rassoc title templedb-agent--section-titles)))
+
 (defun templedb-agent--next-section-after (pos)
-  "Return the buffer position of the first anchored section heading
-strictly after POS, or `point-max' if none. Walks both fixed and
-dynamic sections in the live order."
+  "Return the buffer position of the nearest section heading after POS.
+`point-max' if there is none. By position and not by
+`templedb-agent--section-order': a buffer drawn before that order
+changed keeps its old layout when this file is loaded again, and
+going by the list would let one section's update delete the next."
   (or (cl-loop for id in (templedb-agent--all-section-ids)
                for spos = (templedb-agent--find-section id)
-               when (and spos (> spos pos)) return spos)
+               when (and spos (> spos pos)) minimize spos)
       (point-max)))
 
 (defun templedb-agent--section-end (id)
   "Return the buffer position just before the section that follows ID,
 or `point-max' if ID is the last section (or missing)."
-  (let* ((all (templedb-agent--all-section-ids))
-         (idx (cl-position id all)))
-    (or (and idx
-             (cl-loop for next in (nthcdr (1+ idx) all)
-                      for pos = (templedb-agent--find-section next)
-                      when pos return pos))
-        (point-max))))
+  (if-let ((start (templedb-agent--find-section id)))
+      (templedb-agent--next-section-after start)
+    (point-max)))
 
 (defun templedb-agent--insert-section (id title)
   "Insert `* TITLE\\n' at point, tagged with `templedb-section' = ID.
@@ -415,17 +433,15 @@ UPDATER is called with the tool plist and should mutate it in place."
   "Replace the * Next Prompt section body with TEXT and move point there."
   (let ((inhibit-read-only t))
     (save-excursion
-      (goto-char (point-min))
-      (when (re-search-forward "^\\* Next Prompt\n\n" nil t)
+      (when-let ((body (templedb-agent--section-body-start 'next-prompt)))
+        (goto-char body)
         (let ((start (point))
               (end (templedb-agent--next-section-after (point))))
           (delete-region start end)
           (goto-char start)
           (insert text "\n\n"))))
     ;; Move point into the prompt so the user can edit/send right away.
-    (goto-char (point-min))
-    (when (re-search-forward "^\\* Next Prompt\n\n" nil t)
-      (goto-char (line-end-position 0)))
+    (templedb-agent-focus-prompt)
     (message "Suggestion inserted into * Next Prompt (C-c C-c to send)")))
 
 ;;; Agent-writable sections (Phase D: Findings / Todo / Open Questions +
@@ -1541,8 +1557,12 @@ Must be called from the command loop, never from a process filter."
 ;;;; Org buffer rendering
 
 (defun templedb-agent--render-buffer ()
-  "Render the full agent Org buffer."
-  (let ((inhibit-read-only t))
+  "Render the full agent Org buffer.
+An unsent prompt and a goal survive it: a session is rendered again
+when its process answers, and by then you may have started typing."
+  (let ((inhibit-read-only t)
+        (draft (templedb-agent--get-prompt-text))
+        (goal (templedb-agent--get-goal-text)))
     (erase-buffer)
     (insert (format "#+TITLE: Temple Agent\n"))
     (insert (format "#+TDB_SESSION_ID: %s\n" (or templedb-agent--session-id "")))
@@ -1571,9 +1591,9 @@ Must be called from the command loop, never from a process filter."
     (insert "| Section        | Purpose                                    | Editable |\n")
     (insert "|----------------+--------------------------------------------+----------|\n")
     (insert "| Now            | What Claude is currently doing              | no       |\n")
+    (insert "| Conversation   | Message history and tool activity           | no       |\n")
     (insert "| Goal           | Session goal -- sent to Claude as guidance  | yes      |\n")
     (insert "| Context        | Projects and data sent with each message    | toggle   |\n")
-    (insert "| Conversation   | Message history and tool activity           | no       |\n")
     (insert "| Next Prompt    | Your next message to Claude                 | yes      |\n")
     (insert "| Notes          | Persistent notes (saved to DB)              | yes      |\n")
     (insert "| Scratch        | Scratch space (not sent)                    | yes      |\n\n")
@@ -1637,6 +1657,13 @@ Must be called from the command loop, never from a process filter."
     (insert "\n")
     (insert (or templedb-agent--now-text "Ready") "\n\n")
 
+    (templedb-agent--insert-section 'conversation "Conversation")
+    (insert "\n")
+    ;; The Conversation body is exclusively owned by the ewoc from here down.
+    ;; Nothing else may `insert' into the region between here and the next
+    ;; section anchor (Goal) — all edits go through ewoc mutations.
+    (setq templedb-agent--conv-ewoc
+          (ewoc-create #'templedb-agent--pp-exchange nil nil t))
     ;; Goal (editable, sent to Claude)
     (templedb-agent--insert-section 'goal "Goal")
     (insert "\n")
@@ -1647,13 +1674,6 @@ Must be called from the command loop, never from a process filter."
     (insert "\n")
     (templedb-agent--insert-context-basket)
     (insert "\n")
-    (templedb-agent--insert-section 'conversation "Conversation")
-    (insert "\n")
-    ;; The Conversation body is exclusively owned by the ewoc from here down.
-    ;; Nothing else may `insert' into the region between here and the next
-    ;; section anchor (Next Prompt) — all edits go through ewoc mutations.
-    (setq templedb-agent--conv-ewoc
-          (ewoc-create #'templedb-agent--pp-exchange nil nil t))
     (templedb-agent--insert-section 'next-prompt "Next Prompt")
     (insert "\n\n")
     ;; Agent-writable fixed sections (owned by the agent, not the user).
@@ -1686,7 +1706,14 @@ Must be called from the command loop, never from a process filter."
     ;; Collapse the Guide section by default
     (goto-char (point-min))
     (when (re-search-forward "^\\* Guide" nil t)
-      (org-cycle))))
+      (org-cycle))
+    (templedb-agent--fold-context)
+    (when goal
+      (templedb-agent--set-goal goal))
+    (when (and draft (not (string-empty-p draft)))
+      (save-excursion
+        (goto-char (templedb-agent--section-body-start 'next-prompt))
+        (insert draft "\n")))))
 
 (defun templedb-agent--set-now (text)
   "Update the Now section."
@@ -1727,13 +1754,10 @@ be mistaken for the real heading."
   (or (templedb-agent--find-section 'conversation) (point-min)))
 
 (defun templedb-agent--end-of-conversation ()
-  "Return point just before `* Next Prompt' (for new exchange headings).
+  "Return point just before the section after the Conversation.
 Uses the anchor system so this is robust to any user-typed content
 that pattern-matches a heading."
-  (or (templedb-agent--find-section 'next-prompt)
-      ;; Fall back to walking anchor chain if Next Prompt is missing
-      ;; (defensive; should never happen with the current template).
-      (templedb-agent--section-end 'conversation)))
+  (templedb-agent--section-end 'conversation))
 
 (defun templedb-agent--end-of-current-exchange ()
   "Return point at end of current exchange (last ** heading).
@@ -2078,8 +2102,8 @@ editing (Next Prompt / scratch space) or passively watching."
   "Scroll the agent buffer window to show the latest content.
 
 Only moves point when the user's cursor is inside the Conversation
-section (or before it — Guide/Now/Goal/Context). If the user is
-typing in Next Prompt, editing Scratch/Notes, or in the
+section (or before it — Guide/Now). If the user is typing in Next
+Prompt, editing Goal/Scratch/Notes, or in the
 agent-writable sections (Findings through Open Questions, dynamic),
 the scroll is a no-op — otherwise every streaming chunk and tool
 event yanks point out of what they're typing into whatever
@@ -2087,7 +2111,7 @@ happens to be at `point-max' (usually Scratch)."
   (when-let ((win (get-buffer-window (current-buffer))))
     (let* ((section (templedb-agent--section-of-point))
            (user-editing
-            (memq section '(next-prompt findings decisions evidence
+            (memq section '(goal context next-prompt findings decisions evidence
                             todo open-questions notes scratch)))
            (in-dynamic (and section
                             (string-prefix-p "dynamic:"
@@ -2197,8 +2221,8 @@ output blobs are not persisted per event, so we can't reproduce them."
 (defun templedb-agent--get-prompt-text ()
   "Get the text from the Next Prompt section."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward "^\\* Next Prompt\n\n" nil t)
+    (when-let ((body (templedb-agent--section-body-start 'next-prompt)))
+      (goto-char body)
       (let ((start (point))
             (end (templedb-agent--next-section-after (point))))
         (string-trim (buffer-substring-no-properties start end))))))
@@ -2206,8 +2230,8 @@ output blobs are not persisted per event, so we can't reproduce them."
 (defun templedb-agent--clear-prompt ()
   "Clear the Next Prompt section."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward "^\\* Next Prompt\n\n" nil t)
+    (when-let ((body (templedb-agent--section-body-start 'next-prompt)))
+      (goto-char body)
       (let ((start (point))
             (end (templedb-agent--next-section-after (point))))
         (let ((inhibit-read-only t))
@@ -2412,7 +2436,8 @@ across two model ids."
    "session.open"
    `((session_id . ,templedb-agent--session-id))
    (lambda (result)
-     (let ((session (alist-get 'session result))
+     (let ((in-prompt (eq (templedb-agent--section-of-point) 'next-prompt))
+           (session (alist-get 'session result))
            (messages (alist-get 'messages result))
            (events-by-run (alist-get 'events_by_run result))
            (notes (alist-get 'notes result))
@@ -2437,7 +2462,9 @@ across two model ids."
          (when-let ((s (alist-get 'scratch_org notes)))
            (templedb-agent--set-section-text "Scratch" s)))
        (templedb-agent--restore-sections sections)
-       (goto-char (min pos (point-max)))))))
+       (if in-prompt
+           (templedb-agent--show-prompt)
+         (goto-char (min pos (point-max))))))))
 
 ;;;; Buffer names and spacemacs layouts
 ;;
@@ -2788,6 +2815,7 @@ otherwise often the agent you launched a moment ago."
          (templedb-agent--retitle-buffer)
          (templedb-agent--render-buffer)
          (templedb-agent--set-now "Ready")
+         (templedb-agent--show-prompt)
          (message "Temple Agent session %d created"
                   templedb-agent--session-id))))))
 
@@ -2823,6 +2851,7 @@ otherwise often the agent you launched a moment ago."
              (when-let ((s (alist-get 'scratch_org notes)))
                (templedb-agent--set-section-text "Scratch" s)))
            (templedb-agent--restore-sections sections)
+           (templedb-agent--show-prompt)
            (message "Temple Agent session %d resumed" session-id)))))))
 
 (defun templedb-agent--restore-sections (sections)
@@ -2886,8 +2915,9 @@ anchors show up in the buffer."
 (defun templedb-agent--set-section-text (heading text)
   "Set the text content of an Org section by HEADING name."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward (format "^\\* %s\n\n" (regexp-quote heading)) nil t)
+    (when-let ((body (templedb-agent--section-body-start
+                     (templedb-agent--section-id heading))))
+      (goto-char body)
       (let ((start (point))
             (end (templedb-agent--next-section-after (point))))
         (let ((inhibit-read-only t))
@@ -3064,6 +3094,7 @@ and skips the resume offer, which is usually what you want."
     (templedb-agent--set-now
      (if model (format "Starting %s on %s..." templedb-agent--provider model)
        "Starting agent..."))
+    (templedb-agent--show-prompt)
     ;; Before the process starts: it inherits the vcs session id.
     (when templedb-agent--isolation
       (setq templedb-agent--vcs-session-id (car templedb-agent--isolation)
@@ -3111,6 +3142,7 @@ and skips the resume offer, which is usually what you want."
                      (when-let ((s (alist-get 'scratch_org notes)))
                        (templedb-agent--set-section-text "Scratch" s)))
                    (templedb-agent--restore-sections sections)
+                   (templedb-agent--show-prompt)
                    (message "Temple Agent session %d opened (%s)"
                             session-id (alist-get 'status session))))))))
       (if (< n 10)
@@ -3145,6 +3177,7 @@ and skips the resume offer, which is usually what you want."
     (setq templedb-agent--session-id session-id)
     (templedb-agent--render-buffer)
     (templedb-agent--set-now "Loading session...")
+    (templedb-agent--show-prompt)
     (templedb-agent--start-process)
     (templedb-agent--wait-and-open-session buf session-id)))
 
@@ -4756,24 +4789,46 @@ Uses sqlite3 directly for speed (no process startup)."
 
           )))))
 
+(defun templedb-agent--fold-context ()
+  "Fold the Context section to a line per item.
+The first project shows what is sent and what is not; any others show
+their name. TAB opens a line."
+  (when-let ((start (templedb-agent--find-section 'context)))
+    (let ((end (copy-marker (templedb-agent--section-end 'context)))
+          (first t))
+      (save-excursion
+        (goto-char start)
+        (while (re-search-forward "^\\*\\(\\*\\|\\*\\*\\) " end t)
+          (let ((project (= (length (match-string 1)) 1)))
+            (save-excursion
+              (beginning-of-line)
+              (cond ((not project) (org-fold-hide-subtree))
+                    (first (org-fold-hide-entry))
+                    (t (org-fold-hide-subtree))))
+            (when project
+              (unless first (org-end-of-subtree t))
+              (setq first nil)))))
+      (set-marker end nil))))
+
 (defun templedb-agent--render-context-section ()
   "Re-render just the Context section in place."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward "^\\* Context\n\n" nil t)
+    (when-let ((body (templedb-agent--section-body-start 'context)))
+      (goto-char body)
       (let ((start (point))
             (end (templedb-agent--next-section-after (point))))
         (let ((inhibit-read-only t))
           (delete-region start end)
           (goto-char start)
           (templedb-agent--insert-context-basket)
-          (insert "\n"))))))
+          (insert "\n"))
+        (templedb-agent--fold-context)))))
 
 (defun templedb-agent--get-goal-text ()
   "Get the text from the Goal section."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward "^\\* Goal\n\n" nil t)
+    (when-let ((body (templedb-agent--section-body-start 'goal)))
+      (goto-char body)
       (let ((start (point))
             (end (templedb-agent--next-section-after (point))))
         (let ((text (string-trim (buffer-substring-no-properties start end))))
@@ -4785,8 +4840,8 @@ Uses sqlite3 directly for speed (no process startup)."
 (defun templedb-agent--set-goal (text)
   "Set the Goal section text."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward "^\\* Goal\n\n" nil t)
+    (when-let ((body (templedb-agent--section-body-start 'goal)))
+      (goto-char body)
       (let ((start (point))
             (end (templedb-agent--next-section-after (point))))
         (let ((inhibit-read-only t))
@@ -5426,22 +5481,15 @@ command does not silently undo a filter set from inside the buffer."
   "Position in this buffer where typing a prompt should start.
 
 The end of the Next Prompt body, clamped to the start of the body
-proper. The clamp is not cosmetic: `templedb-agent--get-prompt-text'
-finds the body with `^\\* Next Prompt\\n\\n', so text typed on the
-heading line or on the blank line under it leaves that regex unmatched
-and `templedb-agent-send' reports an empty prompt. Skipping the blank
-line here is the same step `--set-now' takes for the same reason."
+proper: text typed on the heading line is not part of the prompt, and
+`templedb-agent-send' would report an empty one."
   (save-restriction
     (widen)
-    (when-let ((start (templedb-agent--find-section 'next-prompt)))
+    (when-let ((body-start (templedb-agent--section-body-start 'next-prompt)))
       (save-excursion
-        (goto-char start)
-        (forward-line 1)                           ; past the heading
-        (when (looking-at "\n") (forward-char 1))  ; past the blank line
-        (let ((body-start (point)))
-          (goto-char (templedb-agent--section-end 'next-prompt))
-          (skip-chars-backward " \t\n")
-          (max (point) body-start))))))
+        (goto-char (templedb-agent--section-end 'next-prompt))
+        (skip-chars-backward " \t\n")
+        (max (point) body-start)))))
 
 ;;;###autoload
 (defun templedb-agent-focus-prompt ()
@@ -5453,6 +5501,21 @@ line here is the same step `--set-now' takes for the same reason."
     (goto-char pos)
     (when-let ((win (get-buffer-window (current-buffer))))
       (set-window-point win pos))))
+
+(defun templedb-agent--show-prompt ()
+  "Put the cursor in Next Prompt, with Goal and Context above it.
+For when a session opens. Every window on this buffer is placed so the
+prompt is near the bottom, which leaves the rest to what precedes it."
+  (templedb-agent-focus-prompt)
+  (let ((pos (point))
+        (goal (templedb-agent--find-section 'goal)))
+    (dolist (win (get-buffer-window-list nil nil t))
+      (with-selected-window win
+        (goto-char pos)
+        (recenter -6)
+        ;; A short window: give the lines below the prompt up first.
+        (when (and goal (< goal (window-start)))
+          (recenter -2))))))
 
 
 ;;;; Notifications
@@ -5747,11 +5810,11 @@ from your init file to catch alerts from the moment Emacs starts."
 (defun templedb-agent--get-section-text (heading)
   "Get the text content of an Org section by HEADING name."
   (save-excursion
-    (goto-char (point-min))
-    (when (re-search-forward (format "^\\* %s\n\n" (regexp-quote heading)) nil t)
+    (when-let ((body (templedb-agent--section-body-start
+                     (templedb-agent--section-id heading))))
+      (goto-char body)
       (let ((start (point))
-            (end (if (re-search-forward "^\\* " nil t)
-                     (match-beginning 0) (point-max))))
+            (end (templedb-agent--next-section-after (point))))
         (let ((text (string-trim (buffer-substring-no-properties start end))))
           ;; Filter out placeholder text
           (cond
