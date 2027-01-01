@@ -4,6 +4,16 @@ AI commands - consolidated group for Claude Code, vibe, prompt, MCP, and agent.
 """
 
 
+# Named here so that starting any other command does not import the voice server.
+# A test keeps this the same as agent.voice.BACKENDS.
+VOICE_PROVIDERS = ('claude-code', 'chatgpt', 'openrouter', 'fake')
+
+
+def _voice(args):
+    from agent.voice import serve
+    return serve(args)
+
+
 def register(cli):
     """Register AI commands as subcommands under 'ai' top-level command."""
     from cli.commands.claude import ClaudeCommands
@@ -14,6 +24,15 @@ def register(cli):
     ai_parser = cli.register_command('ai', None,
         help_text='AI integration (Claude Code, vibe, prompts, MCP, agent)')
     subparsers = ai_parser.add_subparsers(dest='ai_subcommand')
+
+    voice = subparsers.add_parser('voice', help='Start a private voice conversation in a browser')
+    voice.add_argument('--provider', choices=VOICE_PROVIDERS, action='append',
+                       help='Provider to enable (repeatable, default claude-code)')
+    voice.add_argument('--project', help='Project for OpenRouter key lookup')
+    voice.add_argument('--model', help='Model override for a single provider')
+    voice.add_argument('--tailnet-origin', help='Exact HTTPS origin printed by Tailscale Serve')
+    voice.add_argument('--port', type=int, default=8423)
+    cli.commands['ai.voice'] = _voice
 
     # --- ai claude ---
     claude_cmd = ClaudeCommands()

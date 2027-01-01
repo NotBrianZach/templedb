@@ -104,6 +104,9 @@
             required_files=(
               src/agent/protocol.py
               src/agent/service.py
+              src/agent/voice.py
+              src/agent/voice.js
+              src/agent/voice.html
               src/agent/store.py
               src/cli/commands/agent.py
               src/gui_pages/dashboard.py
@@ -410,7 +413,7 @@
 
             # Python env with all templedb dependencies
             (python3.withPackages (ps: with ps; [
-              pyyaml rich requests cryptography fastapi uvicorn python-multipart
+              pyyaml rich requests cryptography fastapi uvicorn python-multipart httpx
               tree-sitter tree-sitter-python tree-sitter-javascript
 
               # Test runner. Listed here because the suite could not be run

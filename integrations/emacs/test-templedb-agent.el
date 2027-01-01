@@ -779,17 +779,32 @@ exists, and creating it renders the buffer again."
                          (search-forward text)
                          (not (invisible-p (match-beginning 0)))))))
           (should (funcall shown "** one"))
-          (should (funcall shown "ACTIVE Recent Commits"))
-          (should (funcall shown "OFF File Tree"))
+          (should (funcall shown "*** Recent Commits"))
+          (should-not (save-excursion
+                        (goto-char (templedb-agent--find-section 'context))
+                        (re-search-forward "File Tree\\|\\bOFF\\b" nil t)))
           (should-not (funcall shown ":SLUG:"))
           (should-not (funcall shown "abc a commit"))
           (should (funcall shown "** two"))
           (goto-char (templedb-agent--find-section 'context))
           (search-forward "** two")
-          (search-forward "File Tree")
+          (search-forward "Recent Commits")
           (should (invisible-p (match-beginning 0)))
           (should-not (invisible-p (templedb-agent--find-section 'next-prompt)))
-          (should-not (invisible-p (templedb-agent--prompt-point))))))))
+          (should-not (invisible-p (templedb-agent--prompt-point)))))
+      ;; Turned on, an item appears; with none on, the section says so.
+      (let ((all (cdr (assoc "one" templedb-agent--context-config))))
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (prompt choices &rest _)
+                     (if (equal prompt "Project: ") "one"
+                       (cl-find-if (lambda (c) (string-match-p "File" c)) choices)))))
+          (templedb-agent-toggle-context-item))
+        (goto-char (templedb-agent--find-section 'context))
+        (should (search-forward "*** File Tree" nil t))
+        (dolist (pair all) (setcdr pair nil))
+        (templedb-agent--render-context-section)
+        (goto-char (templedb-agent--find-section 'context))
+        (should (search-forward "*** Nothing is sent" nil t))))))
 
 ;;;; Buffer names and spacemacs layouts
 ;;

@@ -1604,7 +1604,7 @@ when its process answers, and by then you may have started typing."
     (insert "| =C-c C-r=      | Resume interrupted run                     |\n")
     (insert "| =, x a=        | Add project to context                     |\n")
     (insert "| =, x r=        | Remove project from context                |\n")
-    (insert "| =, x t=        | Toggle context item                        |\n")
+    (insert "| =, x t=        | Turn a context item on or off, all listed  |\n")
     (insert "| =, x f=        | Add project file to context (with picker)  |\n")
     (insert "| =, x b=        | Add current buffer to context              |\n")
     (insert "| =, x v=        | Add selected region to context             |\n")
@@ -4654,7 +4654,9 @@ Uses sqlite3 directly for speed (no process startup)."
     (error "")))
 
 (defun templedb-agent--insert-context-basket ()
-  "Insert the context basket with per-project Org sub-trees and inline previews."
+  "Insert each project with the context items that are sent, and a preview.
+Items that are off are left out; `templedb-agent-toggle-context-item'
+lists them all."
   (let ((projects (or templedb-agent--projects
                       (when templedb-agent--project
                         (list templedb-agent--project)))))
@@ -4680,19 +4682,21 @@ Uses sqlite3 directly for speed (no process startup)."
           (insert (format ":COMMITS: %d\n" commits))
           (insert ":END:\n\n")
 
-          ;; Each context item as a sub-heading with preview
+          (unless (cl-some (lambda (pair) (alist-get (car pair) items))
+                           templedb-agent--context-items)
+            (insert "*** Nothing is sent (, x t to choose)\n"))
+
+          ;; Each item that is on, as a sub-heading with a preview
           ;; --- Project Prompt ---
-          (let ((val (alist-get 'project_prompt items)))
-            (insert (format "*** %s Project Prompt\n"
-                            (if val "ACTIVE" "OFF")))
+          (when (alist-get 'project_prompt items)
+            (insert "*** Project Prompt\n")
             (insert "CLI paths, MCP tools, workflow rules, vibe-style context.\n")
             (insert "Same prompt used by =templedb ai vibe start=.\n\n"))
 
           ;; --- Recent Commits ---
-          (let ((val (alist-get 'recent_commits items)))
-            (insert (format "*** %s Recent Commits (%d total)\n"
-                            (if val "ACTIVE" "OFF") commits))
-            (when (and val (> commits 0))
+          (when (alist-get 'recent_commits items)
+            (insert (format "*** Recent Commits (%d total)\n" commits))
+            (when (> commits 0)
               (let ((output (templedb-agent--query-detail
                              (format "SELECT substr(commit_hash,1,8) || ' ' || substr(commit_message,1,60) || ' (' || commit_timestamp || ')'
                                       FROM vcs_commits WHERE project_id=(SELECT id FROM projects WHERE slug='%s')
@@ -4703,63 +4707,58 @@ Uses sqlite3 directly for speed (no process startup)."
               (insert "\n")))
 
           ;; --- File Tree ---
-          (let ((val (alist-get 'file_tree items)))
-            (insert (format "*** %s File Tree (%d files, %s lines)\n"
-                            (if val "ACTIVE" "OFF")
+          (when (alist-get 'file_tree items)
+            (insert (format "*** File Tree (%d files, %s lines)\n"
                             files (templedb-agent--format-number lines)))
-            (when val
-              (let ((output (templedb-agent--query-detail
-                             (format "SELECT DISTINCT
-                                        CASE WHEN instr(file_path,'/')>0
-                                             THEN substr(file_path,1,instr(file_path,'/')-1)
-                                             ELSE file_path END as dir
-                                      FROM project_files
-                                      WHERE project_id=(SELECT id FROM projects WHERE slug='%s')
-                                        AND status='active'
-                                      ORDER BY dir LIMIT 20" slug))))
-                (when (not (string-empty-p output))
-                  (insert "Top-level:\n")
-                  (dolist (dir (split-string output "\n"))
-                    (insert (format "- =%s/=\n" dir)))
-                  (insert "\n")))))
+            (let ((output (templedb-agent--query-detail
+                           (format "SELECT DISTINCT
+                                      CASE WHEN instr(file_path,'/')>0
+                                           THEN substr(file_path,1,instr(file_path,'/')-1)
+                                           ELSE file_path END as dir
+                                    FROM project_files
+                                    WHERE project_id=(SELECT id FROM projects WHERE slug='%s')
+                                      AND status='active'
+                                    ORDER BY dir LIMIT 20" slug))))
+              (when (not (string-empty-p output))
+                (insert "Top-level:\n")
+                (dolist (dir (split-string output "\n"))
+                  (insert (format "- =%s/=\n" dir)))
+                (insert "\n"))))
 
           ;; --- Language Breakdown ---
-          (let ((val (alist-get 'schema items)))
-            (insert (format "*** %s Language Breakdown\n"
-                            (if val "ACTIVE" "OFF")))
-            (when val
-              (let ((output (templedb-agent--query-detail
-                             (format "SELECT
-                                CASE
-                                  WHEN file_path LIKE '%%.py' THEN 'Python'
-                                  WHEN file_path LIKE '%%.js' THEN 'JavaScript'
-                                  WHEN file_path LIKE '%%.ts' OR file_path LIKE '%%.tsx' THEN 'TypeScript'
-                                  WHEN file_path LIKE '%%.nix' THEN 'Nix'
-                                  WHEN file_path LIKE '%%.el' THEN 'Emacs Lisp'
-                                  WHEN file_path LIKE '%%.json' THEN 'JSON'
-                                  WHEN file_path LIKE '%%.sql' THEN 'SQL'
-                                  WHEN file_path LIKE '%%.css' THEN 'CSS'
-                                  WHEN file_path LIKE '%%.html' THEN 'HTML'
-                                  ELSE 'Other'
-                                END || '|' || COUNT(*) || '|' || COALESCE(SUM(lines_of_code),0)
-                              FROM project_files
-                              WHERE project_id=(SELECT id FROM projects WHERE slug='%s') AND status='active'
-                              GROUP BY 1 ORDER BY COUNT(*) DESC" slug))))
-                (when (not (string-empty-p output))
-                  (insert "| Language | Files | Lines |\n")
-                  (insert "|----------+-------+-------|\n")
-                  (dolist (line (split-string output "\n"))
-                    (let ((cols (split-string line "|")))
-                      (when (>= (length cols) 3)
-                        (insert (format "| %s | %s | %s |\n"
-                                        (nth 0 cols) (nth 1 cols) (nth 2 cols))))))
-                  (insert "\n")))))
+          (when (alist-get 'schema items)
+            (insert "*** Language Breakdown\n")
+            (let ((output (templedb-agent--query-detail
+                           (format "SELECT
+                              CASE
+                                WHEN file_path LIKE '%%.py' THEN 'Python'
+                                WHEN file_path LIKE '%%.js' THEN 'JavaScript'
+                                WHEN file_path LIKE '%%.ts' OR file_path LIKE '%%.tsx' THEN 'TypeScript'
+                                WHEN file_path LIKE '%%.nix' THEN 'Nix'
+                                WHEN file_path LIKE '%%.el' THEN 'Emacs Lisp'
+                                WHEN file_path LIKE '%%.json' THEN 'JSON'
+                                WHEN file_path LIKE '%%.sql' THEN 'SQL'
+                                WHEN file_path LIKE '%%.css' THEN 'CSS'
+                                WHEN file_path LIKE '%%.html' THEN 'HTML'
+                                ELSE 'Other'
+                              END || '|' || COUNT(*) || '|' || COALESCE(SUM(lines_of_code),0)
+                            FROM project_files
+                            WHERE project_id=(SELECT id FROM projects WHERE slug='%s') AND status='active'
+                            GROUP BY 1 ORDER BY COUNT(*) DESC" slug))))
+              (when (not (string-empty-p output))
+                (insert "| Language | Files | Lines |\n")
+                (insert "|----------+-------+-------|\n")
+                (dolist (line (split-string output "\n"))
+                  (let ((cols (split-string line "|")))
+                    (when (>= (length cols) 3)
+                      (insert (format "| %s | %s | %s |\n"
+                                      (nth 0 cols) (nth 1 cols) (nth 2 cols))))))
+                (insert "\n"))))
 
           ;; --- Environment ---
-          (let ((val (alist-get 'env items)))
-            (insert (format "*** %s Environment (%d envs, %d vars)\n"
-                            (if val "ACTIVE" "OFF") envs vars))
-            (when (and val (> (+ envs vars) 0))
+          (when (alist-get 'env items)
+            (insert (format "*** Environment (%d envs, %d vars)\n" envs vars))
+            (when (> (+ envs vars) 0)
               (when (> envs 0)
                 (let ((output (templedb-agent--query-detail
                                (format "SELECT env_name || ': ' || COALESCE(description,'')
@@ -4782,17 +4781,15 @@ Uses sqlite3 directly for speed (no process startup)."
               (insert "\n")))
 
           ;; --- Selected Files ---
-          (let ((val (alist-get 'selected_files items)))
-            (insert (format "*** %s Selected Files\n"
-                            (if val "ACTIVE" "OFF")))
+          (when (alist-get 'selected_files items)
+            (insert "*** Selected Files\n")
             (insert "Use =, x b= to add current buffer or =, x v= for selection.\n\n"))
 
           )))))
 
 (defun templedb-agent--fold-context ()
   "Fold the Context section to a line per item.
-The first project shows what is sent and what is not; any others show
-their name. TAB opens a line."
+The first project shows what is sent; any others show their name. TAB opens a line."
   (when-let ((start (templedb-agent--find-section 'context)))
     (let ((end (copy-marker (templedb-agent--section-end 'context)))
           (first t))

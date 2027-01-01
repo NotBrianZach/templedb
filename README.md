@@ -187,6 +187,7 @@ command groups:
     ai claude          Claude integration
     ai vibe            Vibe coding sessions
     ai agent           Temple Agent native AI interface (JSON-lines over stdio)
+    ai voice           Voice chat on desktop and Android via a private browser link
     ai mcp             MCP server for Claude Code / other MCP clients
 
   Sync & Network
@@ -505,6 +506,10 @@ the open question on this subsystem; see the
 The graph is bug-productive here: doctor invariants have already caught resolver bugs by asserting things that are *structurally impossible* (e.g., "no `calls` relation has stdlib at `from` and user-CLI at `to`"). See [today's session recap](reports/2026-09-04-1410-session-recap-2-applying-parallel-session-answers.html) for a real bug caught this way.
 
 ---
+
+## Voice conversations
+
+Run `templedb ai voice --provider fake` for a no-credentials test. See [Voice setup](docs/VOICE.md) for Claude Code, Codex with ChatGPT sign-in, OpenRouter and Android over Tailscale Serve.
 
 ## Web GUI (reads the graph, writes edits through it)
 
